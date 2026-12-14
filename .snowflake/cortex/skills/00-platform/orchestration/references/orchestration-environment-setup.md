@@ -18,6 +18,25 @@ The client's ACCOUNTADMIN creates a user for our team member. Everything else is
 ## Instructions
 
 1. Use three placeholders throughout: `<AGENT_DB>`, `<AGENT_SCHEMA>` (holds the agent objects), and `<AGENT_WH>`. Ask the user for their values before generating anything.
+### Schema names in this account
+
+Every schema uses an SCH_ prefix. Wherever any skill names a schema, use the name on the right,
+and fully qualify every object (for example DB_AGENTIC_FW.SCH_CONTROL.AGENT_RUNS).
+Table, view, procedure, tool, column and agent names are unchanged.
+
+| Name in the skills | Schema in this account |
+| --- | --- |
+| `CONTROL` | `SCH_CONTROL` |
+| `DECISIONS` | `SCH_DECISIONS` |
+| `APP` | `SCH_APP` |
+| `<AGENT_SCHEMA>` | `SCH_AGENTIC_FW` |
+| `REQUIREMENTS` | `SCH_REQUIREMENTS` |
+| `DISCOVERY` | `SCH_DISCOVERY` |
+| `ASSESSMENT` | `SCH_ASSESSMENT` |
+
+This applies to DDL, grants, procedure bodies, tool identifiers in tool_resources, registry rows
+(AGENT_FQN, GATE_PROCEDURE) and Streamlit queries.
+
 2. As ACCOUNTADMIN, create the roles and hierarchy:
 
     | Role | Purpose | Granted to |
