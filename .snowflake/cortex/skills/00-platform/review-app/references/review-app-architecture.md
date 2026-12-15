@@ -34,7 +34,7 @@ One Streamlit in Snowflake app, `<AGENT_DB>.APP.DELIVERY_REVIEW_APP`, serves eve
     - Run every query and procedure call through a caller's-rights connection, so each statement executes with the viewer's identity and roles. Decision procedures check `IS_ROLE_IN_SESSION` and record `CURRENT_USER()`.
     - Confirm that caller's rights for Streamlit in Snowflake are available in the account and use the documented connection for it. If they are not available, stop and report it. Do not fall back to owner's rights, because approvals would be recorded as the app owner and the role checks would be meaningless.
 4. Role detection, done once per session and cached:
-    - List the segments with `SELECT SEGMENT_NO, SEGMENT_NAME, OWNER_ROLE FROM CONTROL.SEGMENT WHERE IS_ACTIVE`.
+    - List the segments with `SELECT SEGMENT_NO, SEGMENT_NAME, OWNER_ROLE FROM CONTROL.TBL_SEGMENT WHERE IS_ACTIVE`.
     - For each owner role, run `SELECT IS_ROLE_IN_SESSION('<role>')` with the role as a bound value.
     - Viewers who hold no owner role see read-only pages.
 5. Navigation:
@@ -50,7 +50,7 @@ One Streamlit in Snowflake app, `<AGENT_DB>.APP.DELIVERY_REVIEW_APP`, serves eve
     | Settings | Owner roles |
 
 6. Screen loader:
-    - Map each `AGENT_REGISTRY.REVIEW_SCREEN` key to `screens/<key>.py` and import it with `importlib`.
+    - Map each `TBL_AGENT_REGISTRY.REVIEW_SCREEN` key to `screens/<key>.py` and import it with `importlib`.
     - If a key is NULL or the module is missing, use the generic payload viewer, so a new agent can be reviewed before its screen exists.
 
 ## Coding Conventions

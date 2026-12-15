@@ -10,7 +10,7 @@ description: This skill defines the Streamlit in Snowflake review app shared by 
 The review app is the human side of the framework. It has no business logic of its own: every action calls a platform or agent procedure, and every list reads a view. The same app serves all six segments:
 
 - **Core pages** are generic and driven by the registry: projects, tracker, inbox, decisions and exceptions.
-- **Review screens** are contributed by each agent through a screen key in `AGENT_REGISTRY.REVIEW_SCREEN`. A new segment adds pages without touching the core.
+- **Review screens** are contributed by each agent through a screen key in `TBL_AGENT_REGISTRY.REVIEW_SCREEN`. A new segment adds pages without touching the core.
 
 Decisions must be recorded under the person's own user and role, because the procedures check `IS_ROLE_IN_SESSION` and the audit trail names the decider. The app therefore runs procedures with the viewer's rights, never the app owner's.
 
@@ -26,12 +26,12 @@ Decisions must be recorded under the person's own user and role, because the pro
 2. Build the core pages from `references/review-app-core-screens.md`.
 3. For each agent registered with a `REVIEW_SCREEN`, build `screens/<key>.py` from that agent's `*-review-screen.md` reference, following `references/review-app-screen-contract.md`.
 4. Deploy with `CREATE STREAMLIT` and grant USAGE to every segment owner role and `FW_READER`.
-5. Walk the Segment 1 pilot through the app instead of worksheets. Every decision should appear in `DECISIONS.APPROVALS` under the reviewer's name.
+5. Walk the Segment 1 pilot through the app instead of worksheets. Every decision should appear in `DECISIONS.TBL_APPROVALS` under the reviewer's name.
 
 ## Coding Conventions
 
 - Never write SQL that changes data directly; call the procedures.
-- Never hard-code segment or agent names in core pages; read `SEGMENT` and `AGENT_REGISTRY`.
+- Never hard-code segment or agent names in core pages; read `TBL_SEGMENT` and `TBL_AGENT_REGISTRY`.
 - Show procedure results verbatim, including gate messages, so reviewers see exactly why an approval was blocked.
 - Bind every user value as a parameter; never format it into SQL text.
 - Require a comment before MODIFY, REJECT, skip and reopen, and confirm before every irreversible action.

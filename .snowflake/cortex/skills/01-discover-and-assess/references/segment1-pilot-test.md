@@ -37,7 +37,7 @@ This is the "one simple scenario end to end" for the internal demo. It uses a ti
         - workshop notes: CRM is the source, there are duplicates, and "fast and user friendly", which is untestable.
     - Register `FW_DEMO_SOURCE` with schema filter `CRM` as SNOWFLAKE_NATIVE, with access approved.
     - Call `SP_START_PROJECT`.
-3. Run each stage without waiting for the task: `CALL SP_DISPATCH()` as `FW_AGENT_SERVICE`. Then check `V_AGENT_STAGE_STATUS`, `V_REVIEW_QUEUE` and `AUDIT_LOG`.
+3. Run each stage without waiting for the task: `CALL SP_DISPATCH()` as `FW_AGENT_SERVICE`. Then check `VW_AGENT_STAGE_STATUS`, `VW_REVIEW_QUEUE` and `TBL_AUDIT_LOG`.
 4. Requirements stage:
     - Expect a CONTRADICTION finding (daily vs hourly), an AMBIGUOUS finding ("fast and user friendly"), and clarification questions.
     - Demo approval: a scripting block resolves blocking findings and approves every pending requirement. Then call `SP_RECORD_DECISION(..., 'APPROVE')`.

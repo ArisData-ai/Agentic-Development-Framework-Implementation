@@ -9,11 +9,11 @@ description: This skill defines the platform orchestrator that chains Cortex Age
 
 The orchestrator is shared by every segment. It runs each agent as its own visible step and decides what runs next from tables, not from another AI. Every handoff stops at the segment owner. The loop is Sense, Act, Record, Approve, Route:
 
-- **Sense:** A row in `CONTROL.AGENT_RUN_REQUEST` lands on a stream. A task fires only when the stream has data.
-- **Act:** `SP_RUN_AGENT` calls `SNOWFLAKE.CORTEX.DATA_AGENT_RUN` with the agent name from `AGENT_REGISTRY`, on that agent's persistent thread for the project.
+- **Sense:** A row in `CONTROL.TBL_AGENT_RUN_REQUEST` lands on a stream. A task fires only when the stream has data.
+- **Act:** `SP_RUN_AGENT` calls `SNOWFLAKE.CORTEX.DATA_AGENT_RUN` with the agent name from `TBL_AGENT_REGISTRY`, on that agent's persistent thread for the project.
 - **Record:** The agent does its work through tools and finishes with `submit_handoff`.
 - **Approve:** The agent's approver role calls `SP_RECORD_DECISION`. APPROVE first runs the agent's gate procedure.
-- **Route:** `SP_ROUTE_AFTER` queues the next agent from `SEGMENT_ROUTING`, including across segment boundaries. MODIFY reruns the same agent on its thread with the comments.
+- **Route:** `SP_ROUTE_AFTER` queues the next agent from `TBL_SEGMENT_ROUTING`, including across segment boundaries. MODIFY reruns the same agent on its thread with the comments.
 
 Nothing in this folder is specific to one segment. Segments plug in by registering rows; they never change the platform.
 
@@ -36,10 +36,10 @@ Nothing in this folder is specific to one segment. Segments plug in by registeri
 4. To add a segment or agent:
     - give each agent the three shared tools, a gate procedure and a review screen;
     - create its owner role if it is new (see the environment setup);
-    - MERGE rows into `SEGMENT`, `AGENT_REGISTRY` and `SEGMENT_ROUTING`;
+    - MERGE rows into `TBL_SEGMENT`, `TBL_AGENT_REGISTRY` and `TBL_SEGMENT_ROUTING`;
     - activate the routing edge from the previous segment's last agent.
 5. Projects are created only through procedures the app calls, never by hand-written INSERTs.
-6. Watch progress in `CONTROL.V_AGENT_STAGE_STATUS`, `CONTROL.V_REVIEW_QUEUE` and `CONTROL.AUDIT_LOG`.
+6. Watch progress in `CONTROL.VW_AGENT_STAGE_STATUS`, `CONTROL.VW_REVIEW_QUEUE` and `CONTROL.TBL_AUDIT_LOG`.
 
 ## Coding Conventions
 

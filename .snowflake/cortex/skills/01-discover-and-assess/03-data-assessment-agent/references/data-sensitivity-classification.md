@@ -17,7 +17,7 @@ Classification is the second stage of `assess_queue`. It finds sensitive fields 
 
 ## Instructions
 
-1. The tool calls `SYSTEM$CLASSIFY('<fqn>', {'auto_tag': true, 'sample_count': N})`. If tagging is not permitted it retries without `auto_tag`. Sample size and auto-tagging come from `CONTROL.FRAMEWORK_CONFIG`.
+1. The tool calls `SYSTEM$CLASSIFY('<fqn>', {'auto_tag': true, 'sample_count': N})`. If tagging is not permitted it retries without `auto_tag`. Sample size and auto-tagging come from `CONTROL.TBL_FRAMEWORK_CONFIG`.
 2. Each recommended column is stored in `SENSITIVITY_FINDINGS` with semantic category, privacy category and confidence. LOW confidence sets `NEEDS_MANUAL_REVIEW`.
 3. Columns whose names suggest personal or financial data but received no classification are stored as `UNKNOWN` with manual review. Examples: EMAIL, PHONE, DOB, ADDRESS, SALARY, ACCOUNT, PASSPORT, GENDER, DIAGNOSIS, NAME.
 4. If classification fails entirely, one `*` row is stored as `UNKNOWN`, the CLASSIFY stage is FAILED, and the source cannot be READY.

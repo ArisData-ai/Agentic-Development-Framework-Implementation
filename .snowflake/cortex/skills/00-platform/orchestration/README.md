@@ -8,12 +8,12 @@ This layer turns every registered agent into one chain, from Requirements in Seg
 
 | Step | What happens | Object |
 | --- | --- | --- |
-| Queue | The app starts a project or a reviewer decides; a run request is inserted | `CONTROL.AGENT_RUN_REQUEST` |
+| Queue | The app starts a project or a reviewer decides; a run request is inserted | `CONTROL.TBL_AGENT_RUN_REQUEST` |
 | Dispatch | The task fires when the stream has data and runs each request | `TSK_DISPATCH_AGENT_RUNS` → `SP_DISPATCH` |
 | Act | The agent runs on its persistent thread and does the work with its tools | `SP_RUN_AGENT` → `DATA_AGENT_RUN` |
-| Hand off | The agent's last tool call stores its output for review | `CONTROL.HANDOFFS` |
+| Hand off | The agent's last tool call stores its output for review | `CONTROL.TBL_HANDOFFS` |
 | Approve | The approver decides APPROVE, MODIFY or REJECT; APPROVE runs the gate | `SP_RECORD_DECISION` |
-| Route | The next agent is queued from the routing table | `SP_ROUTE_AFTER`, `SEGMENT_ROUTING` |
+| Route | The next agent is queued from the routing table | `SP_ROUTE_AFTER`, `TBL_SEGMENT_ROUTING` |
 
 ## Roles
 
@@ -28,16 +28,16 @@ This layer turns every registered agent into one chain, from Requirements in Seg
 
 | Table | Purpose |
 | --- | --- |
-| `PROJECT`, `PROJECT_ROLE_MAP` | Projects (app-created only) and per-project role access |
-| `SEGMENT` | The six segments and each one's owner role |
-| `AGENT_REGISTRY` | Agent name passed to `DATA_AGENT_RUN`, approver role, gate procedure, review screen |
-| `SEGMENT_ROUTING` | What runs after each approval (`START` is the entry point) |
-| `AGENT_RUN_REQUEST`, `DISPATCH_LOG` | Queue and its processing record |
-| `AGENT_RUNS`, `AGENT_THREADS` | Every run with request, response and thread; one thread per agent per project |
-| `HANDOFFS` | Agent outputs awaiting review |
-| `DECISIONS.APPROVALS` | Append-only human decisions: APPROVE, MODIFY, REJECT, SKIP, SUPERSEDED |
-| `AUDIT_LOG` | Every run, tool step, handoff, decision and route |
-| `FRAMEWORK_CONFIG` | Model, chunking, batch sizes, look-back windows |
+| `TBL_PROJECT`, `TBL_PROJECT_ROLE_MAP` | Projects (app-created only) and per-project role access |
+| `TBL_SEGMENT` | The six segments and each one's owner role |
+| `TBL_AGENT_REGISTRY` | Agent name passed to `DATA_AGENT_RUN`, approver role, gate procedure, review screen |
+| `TBL_SEGMENT_ROUTING` | What runs after each approval (`START` is the entry point) |
+| `TBL_AGENT_RUN_REQUEST`, `TBL_DISPATCH_LOG` | Queue and its processing record |
+| `TBL_AGENT_RUNS`, `TBL_AGENT_THREADS` | Every run with request, response and thread; one thread per agent per project |
+| `TBL_HANDOFFS` | Agent outputs awaiting review |
+| `DECISIONS.TBL_APPROVALS` | Append-only human decisions: APPROVE, MODIFY, REJECT, SKIP, SUPERSEDED |
+| `TBL_AUDIT_LOG` | Every run, tool step, handoff, decision and route |
+| `TBL_FRAMEWORK_CONFIG` | Model, chunking, batch sizes, look-back windows |
 
 ## Non-Ideal Paths
 
@@ -62,6 +62,6 @@ This layer turns every registered agent into one chain, from Requirements in Seg
 
 ## Before First Deployment
 
-- Confirm Cortex Agents, `AI_COMPLETE`, `AI_PARSE_DOCUMENT` and Cortex Search are available in the client's region. Set `LLM_MODEL` in `FRAMEWORK_CONFIG` to a model the account allows.
+- Confirm Cortex Agents, `AI_COMPLETE`, `AI_PARSE_DOCUMENT` and Cortex Search are available in the client's region. Set `LLM_MODEL` in `TBL_FRAMEWORK_CONFIG` to a model the account allows.
 - `ACCESS_HISTORY` lineage and usage evidence need Enterprise edition. Without it, Discovery still runs and reports the gap.
 - Run a segment pilot test (for Segment 1: `01-discover-and-assess/references/segment1-pilot-test.md`) end to end in a non-production account first. The custom tool `tool_resources` syntax and `DATA_AGENT_RUN` thread fields follow current Snowflake docs, but confirm them in the client's account.

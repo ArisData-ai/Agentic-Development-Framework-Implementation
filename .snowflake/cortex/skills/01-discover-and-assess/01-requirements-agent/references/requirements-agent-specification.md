@@ -11,7 +11,7 @@ Cortex Code creates the agent as `<AGENT_DB>.<AGENT_SCHEMA>.REQUIREMENTS_AGENT` 
 
 - Comment: Segment 1 Discover & Assess: turns intake into a prioritised, cited, conflict-flagged requirements baseline for Lead Validator review
 - Profile: `{"display_name": "Requirements Agent"}`
-- Models: `orchestration: claude-sonnet-4-5` (must match LLM_MODEL in FRAMEWORK_CONFIG and the model granted to FW_AGENT_SERVICE)
+- Models: `orchestration: claude-sonnet-4-5` (must match LLM_MODEL in TBL_FRAMEWORK_CONFIG and the model granted to FW_AGENT_SERVICE)
 - Budget: `seconds: 840`, `tokens: 400000` (synchronous runs end at 15 minutes)
 - Grants: `USAGE` on the agent to `FW_AGENT_SERVICE` only
 

@@ -11,7 +11,7 @@ Cortex Code creates the agent as `<AGENT_DB>.<AGENT_SCHEMA>.DATA_ASSESSMENT_AGEN
 
 - Comment: Segment 1 Discover & Assess: profiles, classifies and scores confirmed sources for migration readiness and risk
 - Profile: `{"display_name": "Data Assessment Agent"}`
-- Models: `orchestration: claude-sonnet-4-5` (must match LLM_MODEL in FRAMEWORK_CONFIG and the model granted to FW_AGENT_SERVICE)
+- Models: `orchestration: claude-sonnet-4-5` (must match LLM_MODEL in TBL_FRAMEWORK_CONFIG and the model granted to FW_AGENT_SERVICE)
 - Budget: `seconds: 840`, `tokens: 400000` (synchronous runs end at 15 minutes)
 - Grants: `USAGE` on the agent to `FW_AGENT_SERVICE` only
 

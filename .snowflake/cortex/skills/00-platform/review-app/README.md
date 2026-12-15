@@ -11,17 +11,17 @@ This is where people work with the framework:
 
 | Page | Purpose | Calls |
 | --- | --- | --- |
-| Portfolio | All projects and where each stands | `PROJECT`, `V_AGENT_STAGE_STATUS` |
+| Portfolio | All projects and where each stands | `TBL_PROJECT`, `VW_AGENT_STAGE_STATUS` |
 | New project | Create a project, then each agent's setup step, then start | `SP_CREATE_PROJECT`, agent setup procedures, `SP_START_PROJECT` |
-| Project | Stage tracker across segments, timeline, runs | `V_AGENT_STAGE_STATUS`, `AUDIT_LOG`, `AGENT_RUNS` |
-| Review inbox | Handoffs waiting for the viewer's decision | `V_REVIEW_QUEUE` |
+| Project | Stage tracker across segments, timeline, runs | `VW_AGENT_STAGE_STATUS`, `TBL_AUDIT_LOG`, `TBL_AGENT_RUNS` |
+| Review inbox | Handoffs waiting for the viewer's decision | `VW_REVIEW_QUEUE` |
 | Handoff review | The agent's own review screen plus Approve / Modify / Reject | Agent screen, `SP_RECORD_DECISION` |
 | Exceptions | Skip, reopen after a scope change, retry a failure | `SP_SKIP_AGENT`, `SP_REOPEN_AGENT`, `SP_RETRY_AGENT` |
 | Settings | Framework config, plus each agent's calibration | Agent settings procedures |
 
 ## How Segments Plug In
 
-The core pages never name an agent. Each agent sets a `REVIEW_SCREEN` key in `AGENT_REGISTRY` and supplies `screens/<key>.py`, described in its own `*-review-screen.md` reference. Segment 1 contributes:
+The core pages never name an agent. Each agent sets a `REVIEW_SCREEN` key in `TBL_AGENT_REGISTRY` and supplies `screens/<key>.py`, described in its own `*-review-screen.md` reference. Segment 1 contributes:
 
 | Key | Agent | What the reviewer does |
 | --- | --- | --- |

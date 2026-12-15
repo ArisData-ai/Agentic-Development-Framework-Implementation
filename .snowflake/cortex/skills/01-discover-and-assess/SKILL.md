@@ -29,13 +29,13 @@ Segment 1 turns a client's unclear starting point into three approved outputs: w
     3. `03-data-assessment-agent/SKILL.md`
 3. Register the segment with MERGE, so reruns are safe:
 
-    **`CONTROL.SEGMENT`**
+    **`CONTROL.TBL_SEGMENT`**
 
     | SEGMENT_NO | SEGMENT_NAME | OWNER_ROLE |
     | --- | --- | --- |
     | 1 | Discover & Assess | FW_LEAD_VALIDATOR |
 
-    **`CONTROL.AGENT_REGISTRY`** (APPROVER_ROLE is `FW_LEAD_VALIDATOR` for all four)
+    **`CONTROL.TBL_AGENT_REGISTRY`** (APPROVER_ROLE is `FW_LEAD_VALIDATOR` for all four)
 
     | AGENT_NAME | AGENT_FQN | SEG.SEQ | GATE_PROCEDURE | REVIEW_SCREEN | IS_ACTIVE |
     | --- | --- | --- | --- | --- | --- |
@@ -44,7 +44,7 @@ Segment 1 turns a client's unclear starting point into three approved outputs: w
     | DATA_ASSESSMENT_AGENT | `<AGENT_DB>.<AGENT_SCHEMA>.DATA_ASSESSMENT_AGENT` | 1.3 | `<AGENT_DB>.ASSESSMENT.SP_GATE_ASSESSMENT` | `readiness_review` | TRUE |
     | DATA_MODELLING_AGENT | `<AGENT_DB>.<AGENT_SCHEMA>.DATA_MODELLING_AGENT` | 2.1 | none | none | FALSE (placeholder until Segment 2 exists) |
 
-    **`CONTROL.SEGMENT_ROUTING`**
+    **`CONTROL.TBL_SEGMENT_ROUTING`**
 
     | FROM_AGENT | TO_AGENT |
     | --- | --- |

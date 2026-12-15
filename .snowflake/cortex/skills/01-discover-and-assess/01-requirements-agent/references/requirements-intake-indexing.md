@@ -34,7 +34,7 @@ This skill covers the Sense phase. The agent calls `process_intake` at the start
     - registers new or changed tickets as already-parsed documents;
     - reads text formats directly (`.txt .md .vtt .srt .csv .json .eml`) and parses the rest with `AI_PARSE_DOCUMENT` in LAYOUT mode, up to 25 documents per call;
     - marks empty or unreadable files `FAILED` with the reason, so the Lead Validator sees them;
-    - splits text with `SPLIT_TEXT_RECURSIVE_CHARACTER` using `CHUNK_SIZE` and `CHUNK_OVERLAP` from `CONTROL.FRAMEWORK_CONFIG`;
+    - splits text with `SPLIT_TEXT_RECURSIVE_CHARACTER` using `CHUNK_SIZE` and `CHUNK_OVERLAP` from `CONTROL.TBL_FRAMEWORK_CONFIG`;
     - returns totals and tells the agent whether to call again.
 
 4. Chunk IDs are deterministic (`<DOCUMENT_ID>-C0001`), so citations stay stable across reruns.

@@ -7,7 +7,7 @@ description: This skill defines the shared control tables, stream, configuration
 
 ## Overview
 
-These objects live in `<AGENT_DB>.CONTROL`, except `APPROVALS`, which lives in `<AGENT_DB>.DECISIONS`. They are the only shared contract between agents, segments and the review app, so their names and columns must not drift. They hold no segment-specific data: each segment adds its own rows to `SEGMENT`, `AGENT_REGISTRY` and `SEGMENT_ROUTING`.
+These objects live in `<AGENT_DB>.CONTROL`, except `TBL_APPROVALS`, which lives in `<AGENT_DB>.DECISIONS`. They are the only shared contract between agents, segments and the review app, so their names and columns must not drift. They hold no segment-specific data: each segment adds its own rows to `TBL_SEGMENT`, `TBL_AGENT_REGISTRY` and `TBL_SEGMENT_ROUTING`.
 
 ## When to Use
 
@@ -17,7 +17,7 @@ These objects live in `<AGENT_DB>.CONTROL`, except `APPROVALS`, which lives in `
 
 ## Tables
 
-**`CONTROL.FRAMEWORK_CONFIG`**
+**`CONTROL.TBL_FRAMEWORK_CONFIG`**
 
     CONFIG_KEY VARCHAR NOT NULL
     CONFIG_VALUE VARIANT NOT NULL
@@ -25,7 +25,7 @@ These objects live in `<AGENT_DB>.CONTROL`, except `APPROVALS`, which lives in `
     UPDATED_AT TIMESTAMP_NTZ DEFAULT SYSDATE()
     PRIMARY KEY (CONFIG_KEY)
 
-**`CONTROL.PROJECT`**
+**`CONTROL.TBL_PROJECT`**
 
     PROJECT_ID VARCHAR NOT NULL
     PROJECT_NAME VARCHAR NOT NULL
@@ -38,13 +38,13 @@ These objects live in `<AGENT_DB>.CONTROL`, except `APPROVALS`, which lives in `
     UPDATED_AT TIMESTAMP_NTZ DEFAULT SYSDATE()
     PRIMARY KEY (PROJECT_ID)
 
-**`CONTROL.PROJECT_ROLE_MAP`**
+**`CONTROL.TBL_PROJECT_ROLE_MAP`**
 
     PROJECT_ID VARCHAR NOT NULL
     ROLE_NAME VARCHAR NOT NULL
     PRIMARY KEY (PROJECT_ID, ROLE_NAME)
 
-**`CONTROL.AGENT_REGISTRY`**
+**`CONTROL.TBL_AGENT_REGISTRY`**
 
     AGENT_NAME VARCHAR NOT NULL  -- e.g. REQUIREMENTS_AGENT
     AGENT_FQN VARCHAR NOT NULL  -- passed to DATA_AGENT_RUN
@@ -59,7 +59,7 @@ These objects live in `<AGENT_DB>.CONTROL`, except `APPROVALS`, which lives in `
     UPDATED_AT TIMESTAMP_NTZ DEFAULT SYSDATE()
     PRIMARY KEY (AGENT_NAME)
 
-**`CONTROL.SEGMENT`**
+**`CONTROL.TBL_SEGMENT`**
 
     SEGMENT_NO NUMBER NOT NULL
     SEGMENT_NAME VARCHAR NOT NULL  -- e.g. Discover & Assess
@@ -68,14 +68,14 @@ These objects live in `<AGENT_DB>.CONTROL`, except `APPROVALS`, which lives in `
     IS_ACTIVE BOOLEAN NOT NULL DEFAULT TRUE
     PRIMARY KEY (SEGMENT_NO)
 
-**`CONTROL.SEGMENT_ROUTING`**
+**`CONTROL.TBL_SEGMENT_ROUTING`**
 
     FROM_AGENT VARCHAR NOT NULL  -- 'START' for the entry point
     TO_AGENT VARCHAR NOT NULL
     IS_ACTIVE BOOLEAN NOT NULL DEFAULT TRUE
     PRIMARY KEY (FROM_AGENT, TO_AGENT)
 
-**`CONTROL.AGENT_RUN_REQUEST`**
+**`CONTROL.TBL_AGENT_RUN_REQUEST`**
 
     REQUEST_ID VARCHAR NOT NULL DEFAULT UUID_STRING()
     PROJECT_ID VARCHAR NOT NULL
@@ -86,7 +86,7 @@ These objects live in `<AGENT_DB>.CONTROL`, except `APPROVALS`, which lives in `
     REQUESTED_AT TIMESTAMP_NTZ DEFAULT SYSDATE()
     PRIMARY KEY (REQUEST_ID)
 
-**`CONTROL.DISPATCH_LOG`**
+**`CONTROL.TBL_DISPATCH_LOG`**
 
     REQUEST_ID VARCHAR NOT NULL
     PROJECT_ID VARCHAR NOT NULL
@@ -101,7 +101,7 @@ These objects live in `<AGENT_DB>.CONTROL`, except `APPROVALS`, which lives in `
     DETAIL VARCHAR
     PRIMARY KEY (REQUEST_ID)
 
-**`CONTROL.AGENT_RUNS`**
+**`CONTROL.TBL_AGENT_RUNS`**
 
     RUN_ID VARCHAR NOT NULL
     REQUEST_ID VARCHAR
@@ -120,7 +120,7 @@ These objects live in `<AGENT_DB>.CONTROL`, except `APPROVALS`, which lives in `
     COMPLETED_AT TIMESTAMP_NTZ
     PRIMARY KEY (RUN_ID)
 
-**`CONTROL.AGENT_THREADS`**
+**`CONTROL.TBL_AGENT_THREADS`**
 
     PROJECT_ID VARCHAR NOT NULL
     AGENT_NAME VARCHAR NOT NULL
@@ -129,7 +129,7 @@ These objects live in `<AGENT_DB>.CONTROL`, except `APPROVALS`, which lives in `
     UPDATED_AT TIMESTAMP_NTZ DEFAULT SYSDATE()
     PRIMARY KEY (PROJECT_ID, AGENT_NAME)
 
-**`CONTROL.HANDOFFS`**
+**`CONTROL.TBL_HANDOFFS`**
 
     HANDOFF_ID VARCHAR NOT NULL
     RUN_ID VARCHAR NOT NULL
@@ -142,7 +142,7 @@ These objects live in `<AGENT_DB>.CONTROL`, except `APPROVALS`, which lives in `
     SUBMITTED_AT TIMESTAMP_NTZ DEFAULT SYSDATE()
     PRIMARY KEY (HANDOFF_ID)
 
-**`CONTROL.AUDIT_LOG`**
+**`CONTROL.TBL_AUDIT_LOG`**
 
     EVENT_ID VARCHAR NOT NULL DEFAULT UUID_STRING()
     PROJECT_ID VARCHAR
@@ -155,7 +155,7 @@ These objects live in `<AGENT_DB>.CONTROL`, except `APPROVALS`, which lives in `
     EVENT_AT TIMESTAMP_NTZ DEFAULT SYSDATE()
     PRIMARY KEY (EVENT_ID)
 
-**`DECISIONS.APPROVALS`**
+**`DECISIONS.TBL_APPROVALS`**
 
     APPROVAL_ID VARCHAR NOT NULL DEFAULT UUID_STRING()
     PROJECT_ID VARCHAR NOT NULL
@@ -170,8 +170,8 @@ These objects live in `<AGENT_DB>.CONTROL`, except `APPROVALS`, which lives in `
 
 ## Stream, Seeds and Views
 
-- Stream `AGENT_RUN_REQUEST_STREAM` on `AGENT_RUN_REQUEST`, `APPEND_ONLY = TRUE`. Grant SELECT to `FW_AGENT_SERVICE`.
-- Seed `FRAMEWORK_CONFIG` with MERGE, so existing values are never overwritten:
+- Stream `AGENT_RUN_REQUEST_STREAM` on `TBL_AGENT_RUN_REQUEST`, `APPEND_ONLY = TRUE`. Grant SELECT to `FW_AGENT_SERVICE`.
+- Seed `TBL_FRAMEWORK_CONFIG` with MERGE, so existing values are never overwritten:
 
     | Key | Default |
     | --- | --- |
@@ -185,8 +185,8 @@ These objects live in `<AGENT_DB>.CONTROL`, except `APPROVALS`, which lives in `
     | `CLASSIFY_AUTO_TAG` | TRUE |
     | `ASSESS_MAX_SOURCES_PER_CALL` | 10 |
 
-- `V_HANDOFF_STATUS`: each handoff with its latest APPROVALS row. `REVIEW_STATUS` = PENDING_REVIEW, APPROVE, MODIFY, REJECT or SUPERSEDED.
-- `V_AGENT_STAGE_STATUS`: per project and registered agent (segments up to the project's current one), `STAGE_STATUS` is evaluated in this order:
+- `VW_HANDOFF_STATUS`: each handoff with its latest TBL_APPROVALS row. `REVIEW_STATUS` = PENDING_REVIEW, APPROVE, MODIFY, REJECT or SUPERSEDED.
+- `VW_AGENT_STAGE_STATUS`: per project and registered agent (segments up to the project's current one), `STAGE_STATUS` is evaluated in this order:
     1. QUEUED: an undispatched request is newer than the last run.
     2. SKIPPED: a SKIP is newer than the last run.
     3. RUNNING.
@@ -195,13 +195,13 @@ These objects live in `<AGENT_DB>.CONTROL`, except `APPROVALS`, which lives in `
     6. NOT_STARTED.
 
   It also shows the last run, handoff, review comments and skip reason.
-- `V_REVIEW_QUEUE`: the latest pending handoff per project and agent, with the approver role, project name, summary, payload and open questions.
+- `VW_REVIEW_QUEUE`: the latest pending handoff per project and agent, with the approver role, project name, summary, payload and open questions.
 - Grants:
-    - Every segment owner role gets INSERT on `AGENT_RUN_REQUEST` and `AUDIT_LOG`, and UPDATE on `PROJECT`.
+    - Every segment owner role gets INSERT on `TBL_AGENT_RUN_REQUEST` and `TBL_AUDIT_LOG`, and UPDATE on `TBL_PROJECT`.
     - `FW_AGENT_SERVICE` gets DML on CONTROL through future grants and SELECT only on `DECISIONS`.
 
 ## Coding Conventions
 
-- Treat `PROJECT` rows as app-created only (through `SP_CREATE_PROJECT`).
-- Never update or delete `APPROVALS` or `AUDIT_LOG` rows.
+- Treat `TBL_PROJECT` rows as app-created only (through `SP_CREATE_PROJECT`).
+- Never update or delete `TBL_APPROVALS` or `TBL_AUDIT_LOG` rows.
 - Use `TIMESTAMP_NTZ` UTC with `SYSDATE()`.

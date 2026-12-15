@@ -18,19 +18,19 @@ Core pages read platform views and call platform procedures. Anything specific t
 ## Instructions
 
 1. **Portfolio:**
-    - One row per project from `CONTROL.PROJECT`: name, client, status, current segment, and the latest stage status from `V_AGENT_STAGE_STATUS`.
+    - One row per project from `CONTROL.TBL_PROJECT`: name, client, status, current segment, and the latest stage status from `VW_AGENT_STAGE_STATUS`.
     - Filters for status and client. A row opens the project page.
 2. **New project wizard:**
     1. Name, client and description, then `CONTROL.SP_CREATE_PROJECT`. Keep the returned PROJECT_ID.
     2. Setup steps: for every active agent in segment order, call `render_setup(...)` if its screen module defines one. In Segment 1 this covers objectives, intake upload and tickets (Requirements), and source registration (Discovery).
     3. A summary of what was entered, then **Start project**, which calls `CONTROL.SP_START_PROJECT`.
 3. **Project page:**
-    - **Tracker:** a stage strip per segment from `V_AGENT_STAGE_STATUS`, with badges for NOT_STARTED, QUEUED, RUNNING, PENDING_REVIEW, APPROVE, MODIFY, REJECT, SUPERSEDED, SKIPPED and FAILED. A pending stage links to its handoff review.
-    - **Timeline:** `CONTROL.AUDIT_LOG` for the project, newest first, filterable by agent and event type.
-    - **Runs:** `CONTROL.AGENT_RUNS`, showing status, mode, attempt, duration, error, and the agent's response text (collapsed).
+    - **Tracker:** a stage strip per segment from `VW_AGENT_STAGE_STATUS`, with badges for NOT_STARTED, QUEUED, RUNNING, PENDING_REVIEW, APPROVE, MODIFY, REJECT, SUPERSEDED, SKIPPED and FAILED. A pending stage links to its handoff review.
+    - **Timeline:** `CONTROL.TBL_AUDIT_LOG` for the project, newest first, filterable by agent and event type.
+    - **Runs:** `CONTROL.TBL_AGENT_RUNS`, showing status, mode, attempt, duration, error, and the agent's response text (collapsed).
     - Refresh every 30 seconds while any stage is QUEUED or RUNNING.
 4. **Review inbox:**
-    - Rows from `CONTROL.V_REVIEW_QUEUE` where `APPROVER_ROLE` is one of the viewer's owner roles.
+    - Rows from `CONTROL.VW_REVIEW_QUEUE` where `APPROVER_ROLE` is one of the viewer's owner roles.
     - Shows project, agent, outcome (COMPLETE, PARTIAL or BLOCKED), summary and age. Oldest first, BLOCKED highlighted.
 5. **Handoff review**, the main reviewer page:
     - **Header:** agent, project, run, outcome and summary. Open questions are shown as a list with a copy button for the next client meeting.
@@ -46,11 +46,11 @@ Core pages read platform views and call platform procedures. Anything specific t
     - **Reopen stage (scope change):** stage and reason, then `CONTROL.SP_REOPEN_AGENT`. First list the downstream stages whose approvals will become SUPERSEDED.
     - **Retry failed stage:** offered for FAILED stages, with an optional comment, then `CONTROL.SP_RETRY_AGENT`.
 7. **Settings:**
-    - Generic: `CONTROL.FRAMEWORK_CONFIG` read-only, plus the registry and routing read-only.
+    - Generic: `CONTROL.TBL_FRAMEWORK_CONFIG` read-only, plus the registry and routing read-only.
     - Agent settings: for each agent the viewer owns, its `render_settings(...)`.
 
 ## Coding Conventions
 
 - Every write goes through a procedure; show its returned JSON status and message.
-- Never show handoffs or projects outside the viewer's `PROJECT_ROLE_MAP` access; the views and policies enforce this, so do not bypass them with owner queries.
+- Never show handoffs or projects outside the viewer's `TBL_PROJECT_ROLE_MAP` access; the views and policies enforce this, so do not bypass them with owner queries.
 - Use plain labels: "Approve", "Send back with comments", "Reject".

@@ -17,7 +17,7 @@ Agents differ in what a reviewer must look at, such as requirements, assets or r
 
 ## Instructions
 
-1. Each agent with `AGENT_REGISTRY.REVIEW_SCREEN = '<key>'` has a module `screens/<key>.py` on the app stage.
+1. Each agent with `TBL_AGENT_REGISTRY.REVIEW_SCREEN = '<key>'` has a module `screens/<key>.py` on the app stage.
 2. The module may define these functions; the core calls only those that exist:
 
         def render_setup(conn, project_id): ...

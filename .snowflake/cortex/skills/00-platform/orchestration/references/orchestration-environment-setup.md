@@ -21,7 +21,7 @@ The client's ACCOUNTADMIN creates a user for our team member. Everything else is
 ### Schema names in this account
 
 Every schema uses an SCH_ prefix. Wherever any skill names a schema, use the name on the right,
-and fully qualify every object (for example DB_AGENTIC_FW.SCH_CONTROL.AGENT_RUNS).
+and fully qualify every object (for example DB_AGENTIC_FW.SCH_CONTROL.TBL_AGENT_RUNS).
 Table, view, procedure, tool, column and agent names are unchanged.
 
 | Name in the skills | Schema in this account |

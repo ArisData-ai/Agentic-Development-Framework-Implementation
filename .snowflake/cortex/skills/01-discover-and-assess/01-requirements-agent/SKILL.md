@@ -26,7 +26,7 @@ The agent does the whole task itself. It processes new intake, extracts requirem
     - human-side procedures and the gate `SP_GATE_REQUIREMENTS` from `references/requirements-validation-handoff.md`;
     - the CREATE AGENT statement from `references/requirements-agent-specification.md`.
 
-   The segment SKILL.md registers the agent in `CONTROL.AGENT_REGISTRY`.
+   The segment SKILL.md registers the agent in `CONTROL.TBL_AGENT_REGISTRY`.
 
 2. Feed intake through the app:
     - Files go to `@<AGENT_DB>.REQUIREMENTS.INTAKE_STAGE/<PROJECT_ID>/<transcripts|notes|tickets|policies|other>/`.

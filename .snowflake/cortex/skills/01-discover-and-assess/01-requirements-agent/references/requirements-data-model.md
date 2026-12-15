@@ -173,7 +173,7 @@ Cortex Code first creates the agent's working schema with the standard agent-sch
 - Governance:
     - tag `SENSITIVITY` (PUBLIC, INTERNAL, CONFIDENTIAL, RESTRICTED) set to CONFIDENTIAL on the intake tables;
     - masking policy `MASK_INTAKE_TEXT` on `PARSED_TEXT` and `CHUNK_TEXT`, which shows values to FW_LEAD_VALIDATOR, FW_AGENT_SERVICE and FW_ADMIN and masks them for everyone else (apply with `FORCE`);
-    - row access policy `PROJECT_ACCESS` on `REQUIREMENT(PROJECT_ID)`, with FW_ADMIN and FW_AGENT_SERVICE bypassing and everyone else limited to roles in `CONTROL.PROJECT_ROLE_MAP`.
+    - row access policy `PROJECT_ACCESS` on `REQUIREMENT(PROJECT_ID)`, with FW_ADMIN and FW_AGENT_SERVICE bypassing and everyone else limited to roles in `CONTROL.TBL_PROJECT_ROLE_MAP`.
 - Seed: one `REQ_SCORING_CONFIG` row for PROJECT_ID `'*'` with weights 0.50 / 0.30 / 0.20.
 
 ## Coding Conventions
