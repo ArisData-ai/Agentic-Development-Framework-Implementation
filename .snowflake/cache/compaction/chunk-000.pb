@@ -1,4 +1,294 @@
 
+þ8
+a.snowflake/cortex/skills/00-platform/orchestration/references/orchestration-runtime-procedures.mdì7---
+name: orchestration-runtime-procedures
+description: This skill defines the orchestrator procedures and task that run agents through SNOWFLAKE.CORTEX.DATA_AGENT_RUN on persistent threads, record human decisions behind approval gates, route to the next agent, and handle skip, reopen, retry, project creation, and registry seeding. Use this skill for any task involving generating or debugging SP_RUN_AGENT, SP_DISPATCH, SP_RECORD_DECISION, SP_ROUTE_AFTER, SP_SKIP_AGENT, SP_REOPEN_AGENT, SP_RETRY_AGENT, SP_CREATE_PROJECT, SP_START_PROJECT, or the dispatcher task.
+---
+ 
+# Orchestration Runtime Procedures
+ 
+## Overview
+ 
+The orchestrator is plain procedures and a task, all in `<AGENT_DB>.CONTROL`. No AI decides what runs next. Every procedure returns a VARCHAR, usually JSON, and is `EXECUTE AS CALLER` unless stated otherwise.
+ 
+## When to Use
+ 
+- Generate the orchestrator.
+- Change how runs, threads, approvals or routing behave.
+- Debug a stuck, failed or skipped run.
+ 
+## Instructions
+ 
+1. **`SP_RUN_AGENT(PROJECT_ID, AGENT_NAME, RUN_MODE DEFAULT 'INITIAL', REVIEWER_COMMENTS DEFAULT NULL, REQUEST_ID DEFAULT NULL)`** (Python) runs one agent:
+    - Read `AGENT_FQN` and `TASK_PROMPT` from an active `AGENT_REGISTRY` row, and validate the name with `^[A-Za-z0-9_$."!]+$`.
+    - Return SKIPPED if the project is not ACTIVE, and SKIPPED_BUSY if this agent already has a RUNNING run for the project.
+    - Create `RUN-` plus 12 hex characters. ATTEMPT_NO is the prior run count plus 1.
+    - Build the user message as lines `PROJECT_ID`, `RUN_ID`, `RUN_MODE`, `AGENT_NAME`, optional `REVIEWER_COMMENTS`, a blank line, then `TASK_PROMPT`. The default prompt tells the agent to run its full workflow, not ask questions, and end with `submit_handoff`.
+    - Persistent threads: if `AGENT_THREADS` has a row for the project and agent, add `thread_id` and `parent_message_id` (the last assistant message id) to the body and call with `create_thread_if_not_present = FALSE`. Otherwise send no thread and pass TRUE.
+    - Insert the RUNNING run, then call:
+ 
+            SELECT SNOWFLAKE.CORTEX.DATA_AGENT_RUN('<agent fqn>', '<request body json>', <TRUE|FALSE>) AS R
+ 
+      Embed both values as escaped string literals: double any `\` and `'`.
+    - If a threaded call fails, write a `THREAD_RESET` audit event and retry once without a thread. Any other failure marks the run FAILED with the error.
+    - From the response, take `thread_id` (top level, else `metadata.thread_id`) and `metadata.assistant_message_id`, and MERGE them into `AGENT_THREADS`.
+    - Status is COMPLETED if a `HANDOFFS` row exists for the RUN_ID, else NO_HANDOFF. Store the response, the text parts of `content` (up to 16,000 characters) and the warnings, and write audit events.
+2. **`SP_DISPATCH()`** (Python), called by the task:
+    - Move every stream row into `DISPATCH_LOG` with an `INSERT ... SELECT`, which consumes the stream.
+    - Run each `DISPATCH_LOG` row whose OUTCOME is NULL, oldest first, through `SP_RUN_AGENT`.
+    - Store the outcome, run id and detail on each row.
+3. **Task `TSK_DISPATCH_AGENT_RUNS`:**
+    - Warehouse `<AGENT_WH>`, `SCHEDULE = '1 MINUTE'`, `USER_TASK_TIMEOUT_MS = 21600000`.
+    - `WHEN SYSTEM$STREAM_HAS_DATA('<AGENT_DB>.CONTROL.AGENT_RUN_REQUEST_STREAM')`, body `CALL SP_DISPATCH()`.
+    - Transfer ownership to `FW_AGENT_SERVICE`, so every agent tool runs with that role, and resume it only after the registry is seeded.
+4. **`SP_RECORD_DECISION(HANDOFF_ID, DECISION, COMMENTS DEFAULT NULL)`** (Python), the approval button:
+    - DECISION must be APPROVE, MODIFY or REJECT, and the agent's `APPROVER_ROLE` must be in session.
+    - The handoff must be the latest for its project and agent, and not already decided.
+    - Comments are required for MODIFY and REJECT.
+    - APPROVE: call the registry's `GATE_PROCEDURE(PROJECT_ID, HANDOFF_ID)`. If it returns `ok: false`, record nothing and return BLOCKED_BY_GATE with its message.
+    - Insert into `DECISIONS.APPROVALS`, then:
+        - APPROVE calls `SP_ROUTE_AFTER`;
+        - MODIFY queues the same agent with RUN_MODE REVISION and the comments;
+        - REJECT sets the project to ON_HOLD.
+    - Write a `HUMAN_DECISION` audit event.
+5. **`SP_ROUTE_AFTER(PROJECT_ID, AGENT_NAME)`** queues every active `TO_AGENT` from `SEGMENT_ROUTING`:
+    - INITIAL if the agent has never run for the project; otherwise REOPEN, with a comment that the upstream stage was re-approved.
+    - If every target is inactive, set the project to AWAITING_NEXT_SEGMENT and move CURRENT_SEGMENT forward. If there are no targets at all, set it to COMPLETED.
+6. **`SP_SKIP_AGENT(PROJECT_ID, AGENT_NAME, REASON)`**: requires the approver role and a reason, and refuses while the stage is RUNNING. It inserts an APPROVALS row with DECISION = SKIP and no handoff, writes an audit event, and calls `SP_ROUTE_AFTER`.
+7. **`SP_REOPEN_AGENT(PROJECT_ID, AGENT_NAME, REASON)`**, for scope change:
+    - Requires the approver role and a reason.
+    - Finds every agent downstream, across segments, through the routing table. Each one whose latest handoff is APPROVE gets an APPROVALS row with DECISION = SUPERSEDED.
+    - Sets the project back to ACTIVE at that agent's segment, queues the agent with RUN_MODE REOPEN, and writes an audit event.
+8. **`SP_RETRY_AGENT(PROJECT_ID, AGENT_NAME, COMMENTS DEFAULT NULL)`** (SQL): requires the approver role. It queues REVISION if a handoff exists, else INITIAL, with a resume comment.
+9. **`SP_CREATE_PROJECT(PROJECT_NAME, CLIENT_NAME, DESCRIPTION DEFAULT NULL)`** (SQL, `EXECUTE AS OWNER`), the app entry point:
+    - Requires a name and client.
+    - Creates `PRJ-` plus 10 hex characters, maps every active segment's `OWNER_ROLE` and `FW_READER` in `PROJECT_ROLE_MAP`, writes an audit event, and returns the id.
+10. **`SP_START_PROJECT(PROJECT_ID)`** (SQL): requires the approver role of a `START` target, an ACTIVE project and no earlier requests. It queues every active `START` target.
+11. Grant USAGE on procedures 4 to 10 to every segment owner role.
+12. Registry and routing are seeded per segment, never here.
+    - Each segment's SKILL.md lists its `SEGMENT`, `AGENT_REGISTRY` and `SEGMENT_ROUTING` rows. Cortex Code MERGEs them after that segment's agents exist.
+    - Resume the task as `FW_AGENT_SERVICE` once the first segment is registered.
+    - A segment's last agent routes to the next segment's first agent. Register that agent with `IS_ACTIVE = FALSE` until it is built, and the project waits in AWAITING_NEXT_SEGMENT.
+13. Every gate procedure has the signature `(PROJECT_ID VARCHAR, HANDOFF_ID VARCHAR)` and returns `{"ok": true|false, "message": ...}`. It runs with the caller's rights, as the validator.
+ 
+## Coding Conventions
+ 
+- Synchronous `DATA_AGENT_RUN` stops at 15 minutes. Keep agent budgets at 840 seconds and make tools resumable. Background mode, with polling of `THREAD_MESSAGES`, is the later upgrade.
+- Write an audit event for every run start, finish, failure, thread reset, decision, skip, reopen and route.
+- Confirm the `DATA_AGENT_RUN` response fields (thread and message ids) in the client's account during the pilot.
+ *
+¶©…Ù 90411cfb4e5bc452d8f8640d83a2517a
+€
+[.snowflake/cortex/skills/00-platform/orchestration/references/orchestration-shared-tools.mdô---
+name: orchestration-shared-tools
+description: This skill defines the three tools every agent in the framework registers, get_project_context, submit_handoff, and log_step, with their procedure signatures, validation rules, and return shapes. Use this skill for any task involving generating these shared procedures, adding a new agent that must plug into the orchestrator, or debugging handoffs and agent briefings.
+---
+ 
+# Orchestration Shared Tools
+ 
+## Overview
+ 
+Every agent gets the same three tools, so the orchestrator can treat all agents alike. All three are `EXECUTE AS CALLER` procedures in `<AGENT_DB>.CONTROL` and return a VARCHAR JSON string.
+ 
+## When to Use
+ 
+- Generate the shared procedures.
+- Add a new agent to the framework.
+- Investigate a run that ended without a handoff.
+ 
+## Instructions
+ 
+1. `TOOL_GET_PROJECT_CONTEXT(PROJECT_ID VARCHAR, AGENT_NAME VARCHAR)` is the agent's briefing. It returns:
+ 
+    | Key | Content |
+    | --- | --- |
+    | `project` | Id, name, client, description, status, current segment |
+    | `business_objectives` | From `REQUIREMENTS.BUSINESS_OBJECTIVE` |
+    | `stage_status` | Every agent's row from `V_AGENT_STAGE_STATUS` |
+    | `approved_upstream_handoffs` | Latest APPROVE handoff per other agent: summary and payload |
+    | `my_previous_handoffs` | This agent's last 3 handoffs, with review status, comments and decider |
+    | `current_run` | This agent's RUNNING run |
+    | `note` | Reminder that a skipped upstream stage has no handoff |
+ 
+    It returns `{"error": ...}` if the project does not exist. Parse VARIANT columns back into JSON objects.
+ 
+2. `TOOL_SUBMIT_HANDOFF(RUN_ID VARCHAR, OUTCOME VARCHAR, SUMMARY VARCHAR, PAYLOAD_JSON VARCHAR DEFAULT NULL, OPEN_QUESTIONS_JSON VARCHAR DEFAULT NULL)` stores the run's output for review.
+    - OUTCOME must be COMPLETE, PARTIAL or BLOCKED, and SUMMARY is required.
+    - The run must exist and be RUNNING. Project and agent are taken from the run, never from the agent.
+    - One handoff per run: a second call returns the existing `handoff_id` and tells the agent to stop.
+    - Invalid JSON is stored wrapped as `{"text": ...}` instead of failing.
+    - It creates `HND-` plus 12 hex characters, inserts into `HANDOFFS`, and writes a `HANDOFF_SUBMITTED` audit event.
+    - It returns `handoff_id`, `review_by` (the approver role) and a message telling the agent its run is complete.
+3. `TOOL_LOG_STEP(RUN_ID VARCHAR, STEP_NAME VARCHAR, STATUS VARCHAR, DETAIL VARCHAR DEFAULT NULL)` inserts an `AGENT_STEP` audit event, taking project and agent from the run.
+4. In each agent spec:
+    - register these tools as `get_project_context`, `submit_handoff` and `log_step`;
+    - tell the agent its exact `agent_name`;
+    - make `submit_handoff` the mandatory last call.
+ 
+## Coding Conventions
+ 
+- Validate RUN_ID against `AGENT_RUNS` on every write; reject runs that are not RUNNING.
+- Never let an agent choose the project or agent name for a handoff.
+- Keep returned JSON small enough for the agent's context: summaries, not raw tables.
+ *
+Œ©…Ù 65d77c69af53d9c10ecccd35ca96cbd8
+§+
+`.snowflake/cortex/skills/00-platform/orchestration/references/orchestration-environment-setup.md–*---
+name: orchestration-environment-setup
+description: This skill defines the one-time platform environment Cortex Code creates in a client's Snowflake account for the agentic delivery framework, including roles, account privileges, warehouse, database, platform schemas, the standard grant pattern every agent schema follows, and read access to client source databases. Use this skill for any task involving initial framework setup, role design, adding a segment approver role, privilege errors, or granting agents access to a new source database.
+---
+
+# Orchestration Environment Setup
+
+## Overview
+
+The client's ACCOUNTADMIN creates a user for our team member. Everything else is created by Cortex Code from this skill. No account setup is in scope. The design has one rule that matters most: the role agents run as can read human decisions but never write them.
+
+## When to Use
+
+- First deployment in a client account.
+- An agent tool fails with a privilege error.
+- A new source database must be discovered and assessed.
+
+## Instructions
+
+1. Use three placeholders throughout: `<AGENT_DB>`, `<AGENT_SCHEMA>` (holds the agent objects), and `<AGENT_WH>`. Ask the user for their values before generating anything.
+
+### Schema and object names in this account
+
+Wherever any skill names a schema, table or view, use the names below, and fully qualify every
+object (for example DB_AGENTIC_FW.SCH_CONTROL.TBL_AGENT_RUNS).
+
+| Name in the skills | Name in this account |
+| --- | --- |
+| `CONTROL` | `SCH_CONTROL` |
+| `DECISIONS` | `SCH_DECISIONS` |
+| `APP` | `SCH_APP` |
+| `<AGENT_SCHEMA>` | `SCH_AGENTIC_FW` |
+| `REQUIREMENTS` | `SCH_REQUIREMENTS` |
+| `DISCOVERY` | `SCH_DISCOVERY` |
+| `ASSESSMENT` | `SCH_ASSESSMENT` |
+| Every table, e.g. `AGENT_RUNS`, `APPROVALS`, `BUSINESS_OBJECTIVE` | `TBL_` + name, e.g. `TBL_AGENT_RUNS`, `TBL_APPROVALS`, `TBL_BUSINESS_OBJECTIVE` |
+| Every view, e.g. `V_REVIEW_QUEUE`, `V_CONFIRMED_SCOPE` | `VW_` + name without `V_`, e.g. `VW_REVIEW_QUEUE`, `VW_CONFIRMED_SCOPE` |
+
+Unchanged: column names, streams (`AGENT_RUN_REQUEST_STREAM`), tasks (`TSK_`), procedures (`SP_`, `TOOL_`),
+agent names, tool names and review screen keys.
+
+This applies to DDL, grants, procedure bodies, tool identifiers in tool_resources, registry rows
+(AGENT_FQN, GATE_PROCEDURE) and Streamlit queries.
+
+2. As ACCOUNTADMIN, create the roles and hierarchy:
+
+    | Role | Purpose | Granted to |
+    | --- | --- | --- |
+    | `FW_ADMIN` | Deploys and owns framework objects | `SYSADMIN` |
+    | `FW_AGENT_SERVICE` | Runs the dispatcher task; every agent tool runs as this role | `FW_ADMIN` |
+    | `FW_LEAD_VALIDATOR` | Segment 1 owner and approver; also creates projects in the app | `FW_ADMIN` |
+    | `FW_READER` | Read-only visibility | `FW_AGENT_SERVICE`, `FW_LEAD_VALIDATOR` |
+
+3. Grant account privileges:
+    - `CREATE DATABASE` and `CREATE WAREHOUSE` to `FW_ADMIN`.
+    - `EXECUTE TASK` to `FW_AGENT_SERVICE`.
+    - Database roles to `FW_AGENT_SERVICE`: `SNOWFLAKE.CORTEX_USER`, `SNOWFLAKE.CLASSIFICATION_ADMIN`, `SNOWFLAKE.OBJECT_VIEWER` (OBJECT_DEPENDENCIES) and `SNOWFLAKE.GOVERNANCE_VIEWER` (ACCESS_HISTORY).
+    - `SNOWFLAKE.CORTEX_USER` to `FW_ADMIN` as well.
+    - Optional: `APPLY TAG ON ACCOUNT` to `FW_AGENT_SERVICE`, so classification can auto-tag.
+   Each later segment adds its own owner role in the same way, for example `FW_LEAD_ARCHITECT` for Architect & Design. Grant it `FW_READER`, grant it to `FW_ADMIN`, and give it the same DECISIONS and CONTROL grants as `FW_LEAD_VALIDATOR`. A segment's SKILL.md names its owner role.
+
+4. As `FW_ADMIN`, create:
+    - the warehouse `<AGENT_WH>` (XSMALL, auto-suspend 60, auto-resume, initially suspended), with USAGE for every framework role;
+    - the database `<AGENT_DB>`;
+    - the platform schemas `CONTROL`, `DECISIONS`, `<AGENT_SCHEMA>` (agent objects) and `APP` (review app).
+5. Add future grants on the platform schemas before any table exists:
+
+    | Schema | FW_AGENT_SERVICE | Segment owner roles | FW_READER |
+    | --- | --- | --- | --- |
+    | CONTROL | SELECT, INSERT, UPDATE, DELETE, TRUNCATE on tables; USAGE on procedures | explicit grants only | SELECT on tables and views |
+    | DECISIONS | SELECT (through FW_READER) | INSERT on tables | SELECT on tables and views |
+
+6. Standard pattern for an agent's working schema. Every agent applies it to the schema it creates, such as `REQUIREMENTS`, `DISCOVERY` or `ASSESSMENT`:
+    - `CREATE SCHEMA IF NOT EXISTS <AGENT_DB>.<SCHEMA>`;
+    - USAGE on the schema to `FW_READER`;
+    - future SELECT, INSERT, UPDATE, DELETE and TRUNCATE on tables, and USAGE on procedures, to `FW_AGENT_SERVICE`;
+    - future SELECT on tables and views to `FW_READER`.
+
+7. For every client database registered as a SNOWFLAKE_NATIVE source, grant `FW_AGENT_SERVICE`:
+    - USAGE on the database, and on all and future schemas;
+    - SELECT on all and future tables and views.
+
+8. The client's admin assigns each segment owner role to its reviewers and `FW_ADMIN` to the delivery engineer.
+
+## Coding Conventions
+
+- Grant to roles, never to users.
+- Never grant UPDATE or DELETE on `DECISIONS` to anyone but `FW_ADMIN`.
+- Agents never get a segment owner role, and owners never get `FW_AGENT_SERVICE`.
+- Keep the setup idempotent (`IF NOT EXISTS`), so it can be rerun safely.
+- Confirm Cortex Agents, AI functions and Cortex Search are available in the client's region before building.
+*
+ñ¤…Ù 39b37f664f1154b0163c0d2818feca8c
+ï
+_internal/object-catalog.md£# Agentic Framework Object Catalog (internal)
+
+Personal reference for objects built in `DB_AGENTIC_FW`. Not committed to git (`_internal/` is in `.gitignore`).
+
+Conventions: schemas `SCH_`, tables `TBL_`, views `VW_`. Streams keep their skill names.
+
+## Control plane
+
+Source SQL: `00-platform/control-plane/01_tables.sql` â€“ `05_grants.sql`.
+
+### Tables
+
+| Table | What it stores |
+| --- | --- |
+| `SCH_CONTROL.TBL_FRAMEWORK_CONFIG` | Framework settings as key/value pairs: LLM model, chunk size and overlap, extraction batch sizes, usage look-back days, classification sampling and auto-tagging. 9 rows seeded. |
+| `SCH_CONTROL.TBL_PROJECT` | One row per client project: name, client, status (ACTIVE / ON_HOLD / AWAITING_NEXT_SEGMENT / COMPLETED) and current segment. App-created only (`SP_CREATE_PROJECT`). |
+| `SCH_CONTROL.TBL_PROJECT_ROLE_MAP` | Which roles can access each project (project â†’ role). |
+| `SCH_CONTROL.TBL_SEGMENT` | Framework segments (e.g. "Discover & Assess"): number, name, owner role, active flag. |
+| `SCH_CONTROL.TBL_AGENT_REGISTRY` | Every agent: Cortex Agent FQN, segment and order, approver role, optional gate procedure, task prompt, review-app screen key. |
+| `SCH_CONTROL.TBL_SEGMENT_ROUTING` | Agent-to-agent routes (who runs next after approval). `START` marks the entry point. |
+| `SCH_CONTROL.TBL_AGENT_RUN_REQUEST` | The queue. Each row asks for an agent to run on a project: INITIAL, REVISION (with reviewer comments) or REOPEN. Its stream triggers dispatch. |
+| `SCH_CONTROL.TBL_DISPATCH_LOG` | How the dispatcher handled each request: pick-up time, run started, outcome, details. |
+| `SCH_CONTROL.TBL_AGENT_RUNS` | Every agent execution: attempt number, status (RUNNING / COMPLETED / NO_HANDOFF / FAILED), thread and message IDs, full request and response, error, timings. |
+| `SCH_CONTROL.TBL_AGENT_THREADS` | Persistent Cortex Agent thread per project and agent, plus last assistant message ID, so later runs continue the same conversation. |
+| `SCH_CONTROL.TBL_HANDOFFS` | What an agent submits for review: outcome (COMPLETE / PARTIAL / BLOCKED), summary, payload, open questions. |
+| `SCH_CONTROL.TBL_AUDIT_LOG` | Every run, tool step, handoff, decision and routing event, with actor, role and details. Never updated or deleted. |
+| `SCH_DECISIONS.TBL_APPROVALS` | Human review decisions on handoffs (APPROVE / MODIFY / REJECT / SKIP / SUPERSEDED), with comments, who decided and under which role. Never updated or deleted. Agents read only. |
+
+### Stream
+
+| Stream | Purpose |
+| --- | --- |
+| `SCH_CONTROL.AGENT_RUN_REQUEST_STREAM` | Append-only stream on `TBL_AGENT_RUN_REQUEST`; signals new run requests to the dispatcher. SELECT granted to `FW_AGENT_SERVICE`. |
+
+### Views
+
+| View | What it shows |
+| --- | --- |
+| `SCH_CONTROL.VW_HANDOFF_STATUS` | Each handoff with its latest review decision (`REVIEW_STATUS`, or PENDING_REVIEW). |
+| `SCH_CONTROL.VW_AGENT_STAGE_STATUS` | Where each agent stands on each project: QUEUED, SKIPPED, RUNNING, FAILED, review status, or NOT_STARTED; plus last run, handoff, comments and skip reason. |
+| `SCH_CONTROL.VW_REVIEW_QUEUE` | Latest pending handoff per project and agent, with approver role, project name, summary, payload, open questions. |
+
+### Flow
+
+1. A request lands in `TBL_AGENT_RUN_REQUEST`.
+2. The dispatcher records it in `TBL_DISPATCH_LOG` and starts a run in `TBL_AGENT_RUNS`, using the thread in `TBL_AGENT_THREADS`.
+3. The agent writes its result to `TBL_HANDOFFS`.
+4. A reviewer decides in `TBL_APPROVALS`.
+5. `TBL_SEGMENT_ROUTING` picks the next agent.
+6. `TBL_AUDIT_LOG` records each step.
+
+### Grants
+
+- `FW_LEAD_VALIDATOR`: INSERT on `TBL_AGENT_RUN_REQUEST`, `TBL_AUDIT_LOG`, `TBL_APPROVALS`; UPDATE on `TBL_PROJECT`.
+- `FW_AGENT_SERVICE`: DML on all `SCH_CONTROL` tables (future grants); SELECT only on `SCH_DECISIONS`.
+- `FW_READER`: SELECT on tables and views in both schemas (future grants).
+
+### Open items
+
+- `FW_LEAD_VALIDATOR` and `FW_AGENT_SERVICE` have no USAGE on `WH_AGENTIC_FW`.
+*
+æŒ…Ù 7b4b761361f6f474a9db77ceba297e4b
 á
 s.snowflake/cortex/skills/01-discover-and-assess/01-requirements-agent/references/requirements-governance-lineage.md½---
 name: requirements-governance-lineage
@@ -857,95 +1147,6 @@ These objects live in `<AGENT_DB>.CONTROL`, except `TBL_APPROVALS`, which lives 
 - Use `TIMESTAMP_NTZ` UTC with `SYSDATE()`.
 *
 ¡Ü„Ù f4be0e02b56759df496a82cd3eb7250f
-À(
-`.snowflake/cortex/skills/00-platform/orchestration/references/orchestration-environment-setup.md¯'---
-name: orchestration-environment-setup
-description: This skill defines the one-time platform environment Cortex Code creates in a client's Snowflake account for the agentic delivery framework, including roles, account privileges, warehouse, database, platform schemas, the standard grant pattern every agent schema follows, and read access to client source databases. Use this skill for any task involving initial framework setup, role design, adding a segment approver role, privilege errors, or granting agents access to a new source database.
----
-
-# Orchestration Environment Setup
-
-## Overview
-
-The client's ACCOUNTADMIN creates a user for our team member. Everything else is created by Cortex Code from this skill. No account setup is in scope. The design has one rule that matters most: the role agents run as can read human decisions but never write them.
-
-## When to Use
-
-- First deployment in a client account.
-- An agent tool fails with a privilege error.
-- A new source database must be discovered and assessed.
-
-## Instructions
-
-1. Use three placeholders throughout: `<AGENT_DB>`, `<AGENT_SCHEMA>` (holds the agent objects), and `<AGENT_WH>`. Ask the user for their values before generating anything.
-### Schema names in this account
-
-Every schema uses an SCH_ prefix. Wherever any skill names a schema, use the name on the right,
-and fully qualify every object (for example DB_AGENTIC_FW.SCH_CONTROL.TBL_AGENT_RUNS).
-Table, view, procedure, tool, column and agent names are unchanged.
-
-| Name in the skills | Schema in this account |
-| --- | --- |
-| `CONTROL` | `SCH_CONTROL` |
-| `DECISIONS` | `SCH_DECISIONS` |
-| `APP` | `SCH_APP` |
-| `<AGENT_SCHEMA>` | `SCH_AGENTIC_FW` |
-| `REQUIREMENTS` | `SCH_REQUIREMENTS` |
-| `DISCOVERY` | `SCH_DISCOVERY` |
-| `ASSESSMENT` | `SCH_ASSESSMENT` |
-
-This applies to DDL, grants, procedure bodies, tool identifiers in tool_resources, registry rows
-(AGENT_FQN, GATE_PROCEDURE) and Streamlit queries.
-
-2. As ACCOUNTADMIN, create the roles and hierarchy:
-
-    | Role | Purpose | Granted to |
-    | --- | --- | --- |
-    | `FW_ADMIN` | Deploys and owns framework objects | `SYSADMIN` |
-    | `FW_AGENT_SERVICE` | Runs the dispatcher task; every agent tool runs as this role | `FW_ADMIN` |
-    | `FW_LEAD_VALIDATOR` | Segment 1 owner and approver; also creates projects in the app | `FW_ADMIN` |
-    | `FW_READER` | Read-only visibility | `FW_AGENT_SERVICE`, `FW_LEAD_VALIDATOR` |
-
-3. Grant account privileges:
-    - `CREATE DATABASE` and `CREATE WAREHOUSE` to `FW_ADMIN`.
-    - `EXECUTE TASK` to `FW_AGENT_SERVICE`.
-    - Database roles to `FW_AGENT_SERVICE`: `SNOWFLAKE.CORTEX_USER`, `SNOWFLAKE.CLASSIFICATION_ADMIN`, `SNOWFLAKE.OBJECT_VIEWER` (OBJECT_DEPENDENCIES) and `SNOWFLAKE.GOVERNANCE_VIEWER` (ACCESS_HISTORY).
-    - `SNOWFLAKE.CORTEX_USER` to `FW_ADMIN` as well.
-    - Optional: `APPLY TAG ON ACCOUNT` to `FW_AGENT_SERVICE`, so classification can auto-tag.
-   Each later segment adds its own owner role in the same way, for example `FW_LEAD_ARCHITECT` for Architect & Design. Grant it `FW_READER`, grant it to `FW_ADMIN`, and give it the same DECISIONS and CONTROL grants as `FW_LEAD_VALIDATOR`. A segment's SKILL.md names its owner role.
-
-4. As `FW_ADMIN`, create:
-    - the warehouse `<AGENT_WH>` (XSMALL, auto-suspend 60, auto-resume, initially suspended), with USAGE for every framework role;
-    - the database `<AGENT_DB>`;
-    - the platform schemas `CONTROL`, `DECISIONS`, `<AGENT_SCHEMA>` (agent objects) and `APP` (review app).
-5. Add future grants on the platform schemas before any table exists:
-
-    | Schema | FW_AGENT_SERVICE | Segment owner roles | FW_READER |
-    | --- | --- | --- | --- |
-    | CONTROL | SELECT, INSERT, UPDATE, DELETE, TRUNCATE on tables; USAGE on procedures | explicit grants only | SELECT on tables and views |
-    | DECISIONS | SELECT (through FW_READER) | INSERT on tables | SELECT on tables and views |
-
-6. Standard pattern for an agent's working schema. Every agent applies it to the schema it creates, such as `REQUIREMENTS`, `DISCOVERY` or `ASSESSMENT`:
-    - `CREATE SCHEMA IF NOT EXISTS <AGENT_DB>.<SCHEMA>`;
-    - USAGE on the schema to `FW_READER`;
-    - future SELECT, INSERT, UPDATE, DELETE and TRUNCATE on tables, and USAGE on procedures, to `FW_AGENT_SERVICE`;
-    - future SELECT on tables and views to `FW_READER`.
-
-7. For every client database registered as a SNOWFLAKE_NATIVE source, grant `FW_AGENT_SERVICE`:
-    - USAGE on the database, and on all and future schemas;
-    - SELECT on all and future tables and views.
-
-8. The client's admin assigns each segment owner role to its reviewers and `FW_ADMIN` to the delivery engineer.
-
-## Coding Conventions
-
-- Grant to roles, never to users.
-- Never grant UPDATE or DELETE on `DECISIONS` to anyone but `FW_ADMIN`.
-- Agents never get a segment owner role, and owners never get `FW_AGENT_SERVICE`.
-- Keep the setup idempotent (`IF NOT EXISTS`), so it can be rerun safely.
-- Confirm Cortex Agents, AI functions and Cortex Search are available in the client's region before building.
-*
-¡Ü„Ù 088e370c9e68765394c9b8f052fd45d5
 Ü
 9.snowflake/cortex/skills/00-platform/review-app/README.mdò# Platform Review App
 
@@ -1609,146 +1810,6 @@ Cortex Code first creates the agent's working schema with the standard agent-sch
 - Never rename a column used by a downstream view without updating every reader.
 *
 ¡Ü„Ù a9f2d81adb32e7bb8222cc52ce2d202a
-¦#
-a.snowflake/cortex/skills/00-platform/orchestration/references/orchestration-runtime-procedures.md”"---
-name: orchestration-environment-setup
-description: This skill defines the one-time platform environment Cortex Code creates in a client's Snowflake account for the agentic delivery framework, including roles, account privileges, warehouse, database, platform schemas, the standard grant pattern every agent schema follows, and read access to client source databases. Use this skill for any task involving initial framework setup, role design, adding a segment approver role, privilege errors, or granting agents access to a new source database.
----
-
-# Orchestration Environment Setup
-
-## Overview
-
-The client's ACCOUNTADMIN creates a user for our team member. Everything else is created by Cortex Code from this skill. No account setup is in scope. The design has one rule that matters most: the role agents run as can read human decisions but never write them.
-
-## When to Use
-
-- First deployment in a client account.
-- An agent tool fails with a privilege error.
-- A new source database must be discovered and assessed.
-
-## Instructions
-
-1. Use three placeholders throughout: `<AGENT_DB>`, `<AGENT_SCHEMA>` (holds the agent objects), and `<AGENT_WH>`. Ask the user for their values before generating anything.
-2. As ACCOUNTADMIN, create the roles and hierarchy:
-
-    | Role | Purpose | Granted to |
-    | --- | --- | --- |
-    | `FW_ADMIN` | Deploys and owns framework objects | `SYSADMIN` |
-    | `FW_AGENT_SERVICE` | Runs the dispatcher task; every agent tool runs as this role | `FW_ADMIN` |
-    | `FW_LEAD_VALIDATOR` | Segment 1 owner and approver; also creates projects in the app | `FW_ADMIN` |
-    | `FW_READER` | Read-only visibility | `FW_AGENT_SERVICE`, `FW_LEAD_VALIDATOR` |
-
-3. Grant account privileges:
-    - `CREATE DATABASE` and `CREATE WAREHOUSE` to `FW_ADMIN`.
-    - `EXECUTE TASK` to `FW_AGENT_SERVICE`.
-    - Database roles to `FW_AGENT_SERVICE`: `SNOWFLAKE.CORTEX_USER`, `SNOWFLAKE.CLASSIFICATION_ADMIN`, `SNOWFLAKE.OBJECT_VIEWER` (OBJECT_DEPENDENCIES) and `SNOWFLAKE.GOVERNANCE_VIEWER` (ACCESS_HISTORY).
-    - `SNOWFLAKE.CORTEX_USER` to `FW_ADMIN` as well.
-    - Optional: `APPLY TAG ON ACCOUNT` to `FW_AGENT_SERVICE`, so classification can auto-tag.
-   Each later segment adds its own owner role in the same way, for example `FW_LEAD_ARCHITECT` for Architect & Design. Grant it `FW_READER`, grant it to `FW_ADMIN`, and give it the same DECISIONS and CONTROL grants as `FW_LEAD_VALIDATOR`. A segment's SKILL.md names its owner role.
-
-4. As `FW_ADMIN`, create:
-    - the warehouse `<AGENT_WH>` (XSMALL, auto-suspend 60, auto-resume, initially suspended), with USAGE for every framework role;
-    - the database `<AGENT_DB>`;
-    - the platform schemas `CONTROL`, `DECISIONS`, `<AGENT_SCHEMA>` (agent objects) and `APP` (review app).
-5. Add future grants on the platform schemas before any table exists:
-
-    | Schema | FW_AGENT_SERVICE | Segment owner roles | FW_READER |
-    | --- | --- | --- | --- |
-    | CONTROL | SELECT, INSERT, UPDATE, DELETE, TRUNCATE on tables; USAGE on procedures | explicit grants only | SELECT on tables and views |
-    | DECISIONS | SELECT (through FW_READER) | INSERT on tables | SELECT on tables and views |
-
-6. Standard pattern for an agent's working schema. Every agent applies it to the schema it creates, such as `REQUIREMENTS`, `DISCOVERY` or `ASSESSMENT`:
-    - `CREATE SCHEMA IF NOT EXISTS <AGENT_DB>.<SCHEMA>`;
-    - USAGE on the schema to `FW_READER`;
-    - future SELECT, INSERT, UPDATE, DELETE and TRUNCATE on tables, and USAGE on procedures, to `FW_AGENT_SERVICE`;
-    - future SELECT on tables and views to `FW_READER`.
-
-7. For every client database registered as a SNOWFLAKE_NATIVE source, grant `FW_AGENT_SERVICE`:
-    - USAGE on the database, and on all and future schemas;
-    - SELECT on all and future tables and views.
-
-8. The client's admin assigns each segment owner role to its reviewers and `FW_ADMIN` to the delivery engineer.
-
-## Coding Conventions
-
-- Grant to roles, never to users.
-- Never grant UPDATE or DELETE on `DECISIONS` to anyone but `FW_ADMIN`.
-- Agents never get a segment owner role, and owners never get `FW_AGENT_SERVICE`.
-- Keep the setup idempotent (`IF NOT EXISTS`), so it can be rerun safely.
-- Confirm Cortex Agents, AI functions and Cortex Search are available in the client's region before building.
-*
-ÇÈ€Ù 4af1726e0bc5cdecc630a726ca0acb7b
- #
-[.snowflake/cortex/skills/00-platform/orchestration/references/orchestration-shared-tools.md”"---
-name: orchestration-environment-setup
-description: This skill defines the one-time platform environment Cortex Code creates in a client's Snowflake account for the agentic delivery framework, including roles, account privileges, warehouse, database, platform schemas, the standard grant pattern every agent schema follows, and read access to client source databases. Use this skill for any task involving initial framework setup, role design, adding a segment approver role, privilege errors, or granting agents access to a new source database.
----
-
-# Orchestration Environment Setup
-
-## Overview
-
-The client's ACCOUNTADMIN creates a user for our team member. Everything else is created by Cortex Code from this skill. No account setup is in scope. The design has one rule that matters most: the role agents run as can read human decisions but never write them.
-
-## When to Use
-
-- First deployment in a client account.
-- An agent tool fails with a privilege error.
-- A new source database must be discovered and assessed.
-
-## Instructions
-
-1. Use three placeholders throughout: `<AGENT_DB>`, `<AGENT_SCHEMA>` (holds the agent objects), and `<AGENT_WH>`. Ask the user for their values before generating anything.
-2. As ACCOUNTADMIN, create the roles and hierarchy:
-
-    | Role | Purpose | Granted to |
-    | --- | --- | --- |
-    | `FW_ADMIN` | Deploys and owns framework objects | `SYSADMIN` |
-    | `FW_AGENT_SERVICE` | Runs the dispatcher task; every agent tool runs as this role | `FW_ADMIN` |
-    | `FW_LEAD_VALIDATOR` | Segment 1 owner and approver; also creates projects in the app | `FW_ADMIN` |
-    | `FW_READER` | Read-only visibility | `FW_AGENT_SERVICE`, `FW_LEAD_VALIDATOR` |
-
-3. Grant account privileges:
-    - `CREATE DATABASE` and `CREATE WAREHOUSE` to `FW_ADMIN`.
-    - `EXECUTE TASK` to `FW_AGENT_SERVICE`.
-    - Database roles to `FW_AGENT_SERVICE`: `SNOWFLAKE.CORTEX_USER`, `SNOWFLAKE.CLASSIFICATION_ADMIN`, `SNOWFLAKE.OBJECT_VIEWER` (OBJECT_DEPENDENCIES) and `SNOWFLAKE.GOVERNANCE_VIEWER` (ACCESS_HISTORY).
-    - `SNOWFLAKE.CORTEX_USER` to `FW_ADMIN` as well.
-    - Optional: `APPLY TAG ON ACCOUNT` to `FW_AGENT_SERVICE`, so classification can auto-tag.
-   Each later segment adds its own owner role in the same way, for example `FW_LEAD_ARCHITECT` for Architect & Design. Grant it `FW_READER`, grant it to `FW_ADMIN`, and give it the same DECISIONS and CONTROL grants as `FW_LEAD_VALIDATOR`. A segment's SKILL.md names its owner role.
-
-4. As `FW_ADMIN`, create:
-    - the warehouse `<AGENT_WH>` (XSMALL, auto-suspend 60, auto-resume, initially suspended), with USAGE for every framework role;
-    - the database `<AGENT_DB>`;
-    - the platform schemas `CONTROL`, `DECISIONS`, `<AGENT_SCHEMA>` (agent objects) and `APP` (review app).
-5. Add future grants on the platform schemas before any table exists:
-
-    | Schema | FW_AGENT_SERVICE | Segment owner roles | FW_READER |
-    | --- | --- | --- | --- |
-    | CONTROL | SELECT, INSERT, UPDATE, DELETE, TRUNCATE on tables; USAGE on procedures | explicit grants only | SELECT on tables and views |
-    | DECISIONS | SELECT (through FW_READER) | INSERT on tables | SELECT on tables and views |
-
-6. Standard pattern for an agent's working schema. Every agent applies it to the schema it creates, such as `REQUIREMENTS`, `DISCOVERY` or `ASSESSMENT`:
-    - `CREATE SCHEMA IF NOT EXISTS <AGENT_DB>.<SCHEMA>`;
-    - USAGE on the schema to `FW_READER`;
-    - future SELECT, INSERT, UPDATE, DELETE and TRUNCATE on tables, and USAGE on procedures, to `FW_AGENT_SERVICE`;
-    - future SELECT on tables and views to `FW_READER`.
-
-7. For every client database registered as a SNOWFLAKE_NATIVE source, grant `FW_AGENT_SERVICE`:
-    - USAGE on the database, and on all and future schemas;
-    - SELECT on all and future tables and views.
-
-8. The client's admin assigns each segment owner role to its reviewers and `FW_ADMIN` to the delivery engineer.
-
-## Coding Conventions
-
-- Grant to roles, never to users.
-- Never grant UPDATE or DELETE on `DECISIONS` to anyone but `FW_ADMIN`.
-- Agents never get a segment owner role, and owners never get `FW_AGENT_SERVICE`.
-- Keep the setup idempotent (`IF NOT EXISTS`), so it can be rerun safely.
-- Confirm Cortex Agents, AI functions and Cortex Search are available in the client's region before building.
-*
-ÇÈ€Ù 8d70735f243acafb5b49ff1f2da20ca5
 Á
 O.snowflake/cortex/skills/01-discover-and-assess/01-requirements-agent/README.mdÁ# Requirements Agent
 
@@ -3078,6 +3139,300 @@ Each agent has the following references:
 End-to-end implementation of the Agentic Framework.
 *
 î»ÿØ 4c9ce3a44cb8c4a55fb681a584643925
+ž
+800-platform/shared-tools/01_tool_get_project_context.sql³-- Shared tool: agent briefing for a project.
+-- Returns a VARCHAR JSON string; {"error": ...} if the project does not exist.
+USE ROLE FW_ADMIN;
+USE WAREHOUSE WH_AGENTIC_FW;
+
+CREATE OR REPLACE PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.TOOL_GET_PROJECT_CONTEXT(
+    PROJECT_ID VARCHAR,
+    AGENT_NAME VARCHAR
+)
+RETURNS VARCHAR
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'main'
+EXECUTE AS CALLER
+AS
+$$
+import json
+
+
+def _parse(value):
+    if value is None:
+        return None
+    try:
+        return json.loads(value)
+    except Exception:
+        return value
+
+
+def _rows(session, sql, params):
+    return [r.as_dict() for r in session.sql(sql, params=params).collect()]
+
+
+def _business_objectives(session, project_id):
+    exists = session.sql(
+        "SELECT COUNT(*) AS N FROM DB_AGENTIC_FW.INFORMATION_SCHEMA.TABLES "
+        "WHERE TABLE_SCHEMA = 'SCH_REQUIREMENTS' AND TABLE_NAME = 'TBL_BUSINESS_OBJECTIVE'"
+    ).collect()[0]["N"]
+    if not exists:
+        return []
+    try:
+        rows = session.sql(
+            "SELECT TO_JSON(OBJECT_CONSTRUCT(*)) AS R "
+            "FROM DB_AGENTIC_FW.SCH_REQUIREMENTS.TBL_BUSINESS_OBJECTIVE WHERE PROJECT_ID = ?",
+            params=[project_id],
+        ).collect()
+        return [json.loads(r["R"]) for r in rows]
+    except Exception:
+        return []
+
+
+def main(session, project_id, agent_name):
+    project = _rows(
+        session,
+        "SELECT PROJECT_ID, PROJECT_NAME, CLIENT_NAME, DESCRIPTION, STATUS, CURRENT_SEGMENT "
+        "FROM DB_AGENTIC_FW.SCH_CONTROL.TBL_PROJECT WHERE PROJECT_ID = ?",
+        [project_id],
+    )
+    if not project:
+        return json.dumps({"error": f"Project {project_id} does not exist."})
+
+    stage_status = _rows(
+        session,
+        "SELECT AGENT_NAME, DISPLAY_NAME, SEGMENT_NO, SEQUENCE_NO, STAGE_STATUS, LAST_RUN_ID, "
+        "LAST_HANDOFF_ID, LAST_REVIEW_STATUS, REVIEW_COMMENTS, SKIP_REASON "
+        "FROM DB_AGENTIC_FW.SCH_CONTROL.VW_AGENT_STAGE_STATUS WHERE PROJECT_ID = ? "
+        "ORDER BY SEGMENT_NO, SEQUENCE_NO",
+        [project_id],
+    )
+
+    upstream = _rows(
+        session,
+        "SELECT AGENT_NAME, HANDOFF_ID, OUTCOME, SUMMARY, TO_JSON(PAYLOAD) AS PAYLOAD, "
+        "DECIDED_BY, DECIDED_AT "
+        "FROM DB_AGENTIC_FW.SCH_CONTROL.VW_HANDOFF_STATUS "
+        "WHERE PROJECT_ID = ? AND AGENT_NAME <> ? AND REVIEW_STATUS = 'APPROVE' "
+        "QUALIFY ROW_NUMBER() OVER (PARTITION BY AGENT_NAME ORDER BY SUBMITTED_AT DESC) = 1",
+        [project_id, agent_name],
+    )
+    for r in upstream:
+        r["PAYLOAD"] = _parse(r["PAYLOAD"])
+
+    previous = _rows(
+        session,
+        "SELECT HANDOFF_ID, RUN_ID, OUTCOME, SUMMARY, SUBMITTED_AT, REVIEW_STATUS, "
+        "REVIEW_COMMENTS, DECIDED_BY, DECIDED_AT "
+        "FROM DB_AGENTIC_FW.SCH_CONTROL.VW_HANDOFF_STATUS "
+        "WHERE PROJECT_ID = ? AND AGENT_NAME = ? ORDER BY SUBMITTED_AT DESC LIMIT 3",
+        [project_id, agent_name],
+    )
+
+    current = _rows(
+        session,
+        "SELECT RUN_ID, REQUEST_ID, RUN_MODE, ATTEMPT_NO, STATUS, STARTED_AT "
+        "FROM DB_AGENTIC_FW.SCH_CONTROL.TBL_AGENT_RUNS "
+        "WHERE PROJECT_ID = ? AND AGENT_NAME = ? AND STATUS = 'RUNNING' "
+        "ORDER BY STARTED_AT DESC NULLS LAST LIMIT 1",
+        [project_id, agent_name],
+    )
+
+    result = {
+        "project": project[0],
+        "business_objectives": _business_objectives(session, project_id),
+        "stage_status": stage_status,
+        "approved_upstream_handoffs": upstream,
+        "my_previous_handoffs": previous,
+        "current_run": current[0] if current else None,
+        "note": "A skipped upstream stage has no handoff; do not wait for or expect one.",
+    }
+    return json.dumps(result, default=str)
+$$;
+,
+ß³…Ù""212d5e11a4bc2a0b9438171666c8c369"
+Ø
+300-platform/shared-tools/02_tool_submit_handoff.sqlò-- Shared tool: store a run's output for review. Mandatory last call of every agent.
+-- Project and agent are always taken from the run, never from the caller.
+USE ROLE FW_ADMIN;
+USE WAREHOUSE WH_AGENTIC_FW;
+
+CREATE OR REPLACE PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.TOOL_SUBMIT_HANDOFF(
+    RUN_ID VARCHAR,
+    OUTCOME VARCHAR,
+    SUMMARY VARCHAR,
+    PAYLOAD_JSON VARCHAR DEFAULT NULL,
+    OPEN_QUESTIONS_JSON VARCHAR DEFAULT NULL
+)
+RETURNS VARCHAR
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'main'
+EXECUTE AS CALLER
+AS
+$$
+import json
+import uuid
+
+VALID_OUTCOMES = ("COMPLETE", "PARTIAL", "BLOCKED")
+
+
+def _as_json(value):
+    if value is None or str(value).strip() == "":
+        return None
+    try:
+        json.loads(value)
+        return value
+    except Exception:
+        return json.dumps({"text": value})
+
+
+def main(session, run_id, outcome, summary, payload_json=None, open_questions_json=None):
+    outcome = (outcome or "").strip().upper()
+    if outcome not in VALID_OUTCOMES:
+        return json.dumps({"error": f"OUTCOME must be one of {', '.join(VALID_OUTCOMES)}."})
+    if summary is None or summary.strip() == "":
+        return json.dumps({"error": "SUMMARY is required."})
+
+    run = session.sql(
+        "SELECT PROJECT_ID, AGENT_NAME, STATUS FROM DB_AGENTIC_FW.SCH_CONTROL.TBL_AGENT_RUNS "
+        "WHERE RUN_ID = ?",
+        params=[run_id],
+    ).collect()
+    if not run:
+        return json.dumps({"error": f"Run {run_id} does not exist."})
+    project_id, agent_name, status = run[0]["PROJECT_ID"], run[0]["AGENT_NAME"], run[0]["STATUS"]
+
+    existing = session.sql(
+        "SELECT HANDOFF_ID FROM DB_AGENTIC_FW.SCH_CONTROL.TBL_HANDOFFS WHERE RUN_ID = ? LIMIT 1",
+        params=[run_id],
+    ).collect()
+    if existing:
+        return json.dumps({
+            "handoff_id": existing[0]["HANDOFF_ID"],
+            "message": "A handoff already exists for this run. Your run is complete; stop now.",
+        })
+
+    if status != "RUNNING":
+        return json.dumps({"error": f"Run {run_id} is {status}, not RUNNING."})
+
+    handoff_id = "HND-" + uuid.uuid4().hex[:12].upper()
+    session.sql(
+        "INSERT INTO DB_AGENTIC_FW.SCH_CONTROL.TBL_HANDOFFS "
+        "(HANDOFF_ID, RUN_ID, PROJECT_ID, AGENT_NAME, OUTCOME, SUMMARY, PAYLOAD, OPEN_QUESTIONS) "
+        "SELECT ?, ?, ?, ?, ?, ?, PARSE_JSON(?), PARSE_JSON(?)",
+        params=[handoff_id, run_id, project_id, agent_name, outcome, summary,
+                _as_json(payload_json), _as_json(open_questions_json)],
+    ).collect()
+
+    session.sql(
+        "INSERT INTO DB_AGENTIC_FW.SCH_CONTROL.TBL_AUDIT_LOG "
+        "(PROJECT_ID, RUN_ID, AGENT_NAME, EVENT_TYPE, DETAIL) "
+        "SELECT ?, ?, ?, 'HANDOFF_SUBMITTED', PARSE_JSON(?)",
+        params=[project_id, run_id, agent_name,
+                json.dumps({"handoff_id": handoff_id, "outcome": outcome})],
+    ).collect()
+
+    approver = session.sql(
+        "SELECT APPROVER_ROLE FROM DB_AGENTIC_FW.SCH_CONTROL.TBL_AGENT_REGISTRY WHERE AGENT_NAME = ?",
+        params=[agent_name],
+    ).collect()
+
+    return json.dumps({
+        "handoff_id": handoff_id,
+        "review_by": approver[0]["APPROVER_ROLE"] if approver else None,
+        "message": "Handoff submitted for review. Your run is complete; stop now.",
+    })
+$$;
+,
+ß³…Ù""25036761fbc54b09baf9f02933fb3582"
+£
+-00-platform/shared-tools/03_tool_log_step.sqlÃ-- Shared tool: record an AGENT_STEP audit event. Project and agent come from the run.
+USE ROLE FW_ADMIN;
+USE WAREHOUSE WH_AGENTIC_FW;
+
+CREATE OR REPLACE PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.TOOL_LOG_STEP(
+    RUN_ID VARCHAR,
+    STEP_NAME VARCHAR,
+    STATUS VARCHAR,
+    DETAIL VARCHAR DEFAULT NULL
+)
+RETURNS VARCHAR
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    v_project_id VARCHAR;
+    v_agent_name VARCHAR;
+    v_run_status VARCHAR;
+BEGIN
+    SELECT MAX(PROJECT_ID), MAX(AGENT_NAME), MAX(STATUS)
+      INTO :v_project_id, :v_agent_name, :v_run_status
+      FROM DB_AGENTIC_FW.SCH_CONTROL.TBL_AGENT_RUNS
+     WHERE RUN_ID = :RUN_ID;
+
+    IF (v_run_status IS NULL) THEN
+        RETURN TO_JSON(OBJECT_CONSTRUCT('error', 'Run ' || :RUN_ID || ' does not exist.'));
+    END IF;
+    IF (v_run_status <> 'RUNNING') THEN
+        RETURN TO_JSON(OBJECT_CONSTRUCT('error', 'Run ' || :RUN_ID || ' is ' || v_run_status || ', not RUNNING.'));
+    END IF;
+    IF (STEP_NAME IS NULL OR TRIM(STEP_NAME) = '') THEN
+        RETURN TO_JSON(OBJECT_CONSTRUCT('error', 'STEP_NAME is required.'));
+    END IF;
+
+    INSERT INTO DB_AGENTIC_FW.SCH_CONTROL.TBL_AUDIT_LOG
+        (PROJECT_ID, RUN_ID, AGENT_NAME, EVENT_TYPE, DETAIL)
+    SELECT :v_project_id, :RUN_ID, :v_agent_name, 'AGENT_STEP',
+           OBJECT_CONSTRUCT('step_name', :STEP_NAME, 'status', :STATUS, 'detail', :DETAIL);
+
+    RETURN TO_JSON(OBJECT_CONSTRUCT('logged', TRUE, 'run_id', :RUN_ID, 'step_name', :STEP_NAME));
+END;
+$$;
+,
+ß³…Ù""99fd42a8a2aeffbba1e9e61cadcf15b4"
+³
+&00-platform/shared-tools/04_grants.sqlÚ-- Agents call the shared tools as FW_AGENT_SERVICE.
+USE ROLE FW_ADMIN;
+
+GRANT USAGE ON PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.TOOL_GET_PROJECT_CONTEXT(VARCHAR, VARCHAR)
+    TO ROLE FW_AGENT_SERVICE;
+GRANT USAGE ON PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.TOOL_SUBMIT_HANDOFF(VARCHAR, VARCHAR, VARCHAR, VARCHAR, VARCHAR)
+    TO ROLE FW_AGENT_SERVICE;
+GRANT USAGE ON PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.TOOL_LOG_STEP(VARCHAR, VARCHAR, VARCHAR, VARCHAR)
+    TO ROLE FW_AGENT_SERVICE;
+,
+ß³…Ù""28d19b1b759d0156f0c5f48e11b59ddc"
+û
+100-environment/platform-setup/warehouse-setup.sql™-- Warehouse Setup
+
+USE ROLE FW_ADMIN;
+
+CREATE WAREHOUSE IF NOT EXISTS WH_AGENTIC_FW
+    WAREHOUSE_SIZE = XSMALL
+    AUTO_SUSPEND = 60
+    AUTO_RESUME = TRUE
+    INITIALLY_SUSPENDED = TRUE
+    COMMENT = 'Agentic framework warehouse';
+
+GRANT USAGE ON WAREHOUSE WH_AGENTIC_FW TO ROLE FW_AGENT_SERVICE;
+GRANT USAGE ON WAREHOUSE WH_AGENTIC_FW TO ROLE FW_LEAD_VALIDATOR;
+GRANT USAGE ON WAREHOUSE WH_AGENTIC_FW TO ROLE FW_READER;
+
+USE ROLE FW_ADMIN;
+GRANT USAGE ON WAREHOUSE WH_AGENTIC_FW TO ROLE FW_AGENT_SERVICE;
+GRANT USAGE ON WAREHOUSE WH_AGENTIC_FW TO ROLE FW_LEAD_VALIDATOR;
+GRANT USAGE ON WAREHOUSE WH_AGENTIC_FW TO ROLE FW_READER;
+
+USE WAREHOUSE WH_AGENTIC_FW;
+
+
+*
+ª—…Ù 9733a98ad77d40d2383fd413e5d3b692
 ß#
 &00-platform/control-plane/04_views.sqlˆ#-- Orchestration control plane: status views
 
@@ -3431,32 +3786,6 @@ CREATE TABLE IF NOT EXISTS DB_AGENTIC_FW.SCH_DECISIONS.TBL_APPROVALS (
 );
 *
 ¼Ø„Ù 4b176c4a10c1cb5aa48a617913a8bb12
-û
-100-environment/platform-setup/warehouse-setup.sql™-- Warehouse Setup
-
-USE ROLE FW_ADMIN;
-
-CREATE WAREHOUSE IF NOT EXISTS WH_AGENTIC_FW
-    WAREHOUSE_SIZE = XSMALL
-    AUTO_SUSPEND = 60
-    AUTO_RESUME = TRUE
-    INITIALLY_SUSPENDED = TRUE
-    COMMENT = 'Agentic framework warehouse';
-
-GRANT USAGE ON WAREHOUSE WH_AGENTIC_WH TO ROLE FW_AGENT_SERVICE;
-GRANT USAGE ON WAREHOUSE WH_AGENTIC_FW TO ROLE FW_LEAD_VALIDATOR;
-GRANT USAGE ON WAREHOUSE WH_AGENTIC_FW TO ROLE FW_READER;
-
-USE ROLE FW_ADMIN;
-GRANT USAGE ON WAREHOUSE WH_AGENTIC_FW TO ROLE FW_AGENT_SERVICE;
-GRANT USAGE ON WAREHOUSE WH_AGENTIC_FW TO ROLE FW_LEAD_VALIDATOR;
-GRANT USAGE ON WAREHOUSE WH_AGENTIC_FW TO ROLE FW_READER;
-
-USE WAREHOUSE WH_AGENTIC_FW;
-
-
-*
-×é€Ù adac0ebfd8524823607ab7b683c5b2b2
 ª
 100-environment/access-setup/access-privileges.sqlÈUSE ROLE FW_ADMIN;
 USE WAREHOUSE WH_AGENTIC_FW;
