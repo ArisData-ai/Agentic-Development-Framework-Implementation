@@ -32,21 +32,20 @@ def _rows(session, sql, params):
 
 
 def _business_objectives(session, project_id):
-    exists = session.sql(
-        "SELECT COUNT(*) AS N FROM DB_AGENTIC_FW.INFORMATION_SCHEMA.TABLES "
-        "WHERE TABLE_SCHEMA = 'SCH_REQUIREMENTS' AND TABLE_NAME = 'TBL_BUSINESS_OBJECTIVE'"
-    ).collect()[0]["N"]
-    if not exists:
-        return []
+    """Returns (objectives, warnings); never raises."""
     try:
         rows = session.sql(
             "SELECT TO_JSON(OBJECT_CONSTRUCT(*)) AS R "
             "FROM DB_AGENTIC_FW.SCH_REQUIREMENTS.TBL_BUSINESS_OBJECTIVE WHERE PROJECT_ID = ?",
             params=[project_id],
         ).collect()
-        return [json.loads(r["R"]) for r in rows]
-    except Exception:
-        return []
+        return [json.loads(r["R"]) for r in rows], []
+    except Exception as e:
+        message = str(e)
+        missing_object = "TBL_BUSINESS_OBJECTIVE" in message.upper() or "SCH_REQUIREMENTS" in message.upper()
+        if missing_object and "does not exist or not authorized" in message:
+            return [], ["TBL_BUSINESS_OBJECTIVE not created yet"]
+        return [], [f"business_objectives lookup failed: {message}"]
 
 
 def main(session, project_id, agent_name):
@@ -98,14 +97,18 @@ def main(session, project_id, agent_name):
         [project_id, agent_name],
     )
 
+    objectives, warnings = _business_objectives(session, project_id)
+
     result = {
         "project": project[0],
-        "business_objectives": _business_objectives(session, project_id),
+        "business_objectives": objectives,
         "stage_status": stage_status,
         "approved_upstream_handoffs": upstream,
         "my_previous_handoffs": previous,
         "current_run": current[0] if current else None,
         "note": "A skipped upstream stage has no handoff; do not wait for or expect one.",
     }
+    if warnings:
+        result["warnings"] = warnings
     return json.dumps(result, default=str)
 $$;
