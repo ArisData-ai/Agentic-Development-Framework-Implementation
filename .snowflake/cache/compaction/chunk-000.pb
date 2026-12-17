@@ -1,4 +1,148 @@
 
+¿1
+_internal/object-catalog.mdó0# Agentic Framework Object Catalog (internal)
+
+Personal reference for objects built in `DB_AGENTIC_FW`. Not committed to git (`_internal/` is in `.gitignore`).
+
+Conventions: schemas `SCH_`, tables `TBL_`, views `VW_`. Streams keep their skill names.
+
+## Control plane
+
+Source SQL: `00-platform/control-plane/01_tables.sql` â€“ `05_grants.sql`.
+
+### Tables
+
+| Table | What it stores |
+| --- | --- |
+| `SCH_CONTROL.TBL_FRAMEWORK_CONFIG` | Framework settings as key/value pairs: LLM model, chunk size and overlap, extraction batch sizes, usage look-back days, classification sampling and auto-tagging. 9 rows seeded. |
+| `SCH_CONTROL.TBL_PROJECT` | One row per client project: name, client, status (ACTIVE / ON_HOLD / AWAITING_NEXT_SEGMENT / COMPLETED) and current segment. App-created only (`SP_CREATE_PROJECT`). |
+| `SCH_CONTROL.TBL_PROJECT_ROLE_MAP` | Which roles can access each project (project â†’ role). |
+| `SCH_CONTROL.TBL_SEGMENT` | Framework segments (e.g. "Discover & Assess"): number, name, owner role, active flag. |
+| `SCH_CONTROL.TBL_AGENT_REGISTRY` | Every agent: Cortex Agent FQN, segment and order, approver role, optional gate procedure, task prompt, review-app screen key. |
+| `SCH_CONTROL.TBL_SEGMENT_ROUTING` | Agent-to-agent routes (who runs next after approval). `START` marks the entry point. |
+| `SCH_CONTROL.TBL_AGENT_RUN_REQUEST` | The queue. Each row asks for an agent to run on a project: INITIAL, REVISION (with reviewer comments) or REOPEN. Its stream triggers dispatch. |
+| `SCH_CONTROL.TBL_DISPATCH_LOG` | How the dispatcher handled each request: pick-up time, run started, outcome, details. |
+| `SCH_CONTROL.TBL_AGENT_RUNS` | Every agent execution: attempt number, status (RUNNING / COMPLETED / NO_HANDOFF / FAILED), thread and message IDs, full request and response, error, timings. |
+| `SCH_CONTROL.TBL_AGENT_THREADS` | Persistent Cortex Agent thread per project and agent, plus last assistant message ID, so later runs continue the same conversation. |
+| `SCH_CONTROL.TBL_HANDOFFS` | What an agent submits for review: outcome (COMPLETE / PARTIAL / BLOCKED), summary, payload, open questions. |
+| `SCH_CONTROL.TBL_AUDIT_LOG` | Every run, tool step, handoff, decision and routing event, with actor, role and details. Never updated or deleted. |
+| `SCH_DECISIONS.TBL_APPROVALS` | Human review decisions on handoffs (APPROVE / MODIFY / REJECT / SKIP / SUPERSEDED), with comments, who decided and under which role. Never updated or deleted. Agents read only. |
+
+### Stream
+
+| Stream | Purpose |
+| --- | --- |
+| `SCH_CONTROL.AGENT_RUN_REQUEST_STREAM` | Append-only stream on `TBL_AGENT_RUN_REQUEST`; signals new run requests to the dispatcher. SELECT granted to `FW_AGENT_SERVICE`. |
+
+### Views
+
+| View | What it shows |
+| --- | --- |
+| `SCH_CONTROL.VW_HANDOFF_STATUS` | Each handoff with its latest review decision (`REVIEW_STATUS`, or PENDING_REVIEW). |
+| `SCH_CONTROL.VW_AGENT_STAGE_STATUS` | Where each agent stands on each project: QUEUED, SKIPPED, RUNNING, FAILED, review status, or NOT_STARTED; plus last run, handoff, comments and skip reason. |
+| `SCH_CONTROL.VW_REVIEW_QUEUE` | Latest pending handoff per project and agent, with approver role, project name, summary, payload, open questions. |
+
+### Flow
+
+1. A request lands in `TBL_AGENT_RUN_REQUEST`.
+2. The dispatcher records it in `TBL_DISPATCH_LOG` and starts a run in `TBL_AGENT_RUNS`, using the thread in `TBL_AGENT_THREADS`.
+3. The agent writes its result to `TBL_HANDOFFS`.
+4. A reviewer decides in `TBL_APPROVALS`.
+5. `TBL_SEGMENT_ROUTING` picks the next agent.
+6. `TBL_AUDIT_LOG` records each step.
+
+### Grants
+
+- `FW_LEAD_VALIDATOR`: INSERT on `TBL_AGENT_RUN_REQUEST`, `TBL_AUDIT_LOG`, `TBL_APPROVALS`; UPDATE on `TBL_PROJECT`.
+- `FW_AGENT_SERVICE`: DML on all `SCH_CONTROL` tables (future grants); SELECT only on `SCH_DECISIONS`.
+- `FW_READER`: SELECT on tables and views in both schemas (future grants).
+
+### Open items
+
+- `FW_LEAD_VALIDATOR` and `FW_AGENT_SERVICE` have no USAGE on `WH_AGENTIC_FW`.
+
+## Shared tools
+
+Source SQL: `00-platform/shared-tools/01_tool_get_project_context.sql` â€“ `04_grants.sql`.
+
+All three are `EXECUTE AS CALLER` procedures that return a VARCHAR JSON string. Agents register them as `get_project_context`, `submit_handoff` and `log_step`.
+
+### Procedures
+
+| Procedure | Language | What it does |
+| --- | --- | --- |
+| `SCH_CONTROL.TOOL_GET_PROJECT_CONTEXT(PROJECT_ID, AGENT_NAME)` | Python 3.11 | Agent briefing: `project`, `business_objectives`, `stage_status`, `approved_upstream_handoffs` (latest APPROVE per other agent), `my_previous_handoffs` (last 3), `current_run` (RUNNING run), `note`. Returns `{"error": ...}` for an unknown project. `business_objectives` is `[]` with `warnings: ["TBL_BUSINESS_OBJECTIVE not created yet"]` while `SCH_REQUIREMENTS.TBL_BUSINESS_OBJECTIVE` is missing; any other lookup error gives `[]` with `warnings: ["business_objectives lookup failed: <error>"]`. |
+| `SCH_CONTROL.TOOL_SUBMIT_HANDOFF(RUN_ID, OUTCOME, SUMMARY, PAYLOAD_JSON DEFAULT NULL, OPEN_QUESTIONS_JSON DEFAULT NULL)` | Python 3.11 | Writes one `TBL_HANDOFFS` row per run (`HND-` + 12 hex) and a `HANDOFF_SUBMITTED` audit event. OUTCOME must be COMPLETE / PARTIAL / BLOCKED; SUMMARY required; run must be RUNNING; project and agent come from the run. A repeat call returns the existing id. Invalid JSON is stored as `{"text": ...}`. Returns `handoff_id`, `review_by` (registry `APPROVER_ROLE`), `message`. |
+| `SCH_CONTROL.TOOL_LOG_STEP(RUN_ID, STEP_NAME, STATUS, DETAIL DEFAULT NULL)` | SQL | Inserts an `AGENT_STEP` audit event with `{step_name, status, detail}`; project and agent come from the run; rejects runs that are not RUNNING. |
+
+### Grants
+
+- `FW_AGENT_SERVICE`: USAGE on all three procedures.
+
+### Notes
+
+- A repeat `TOOL_SUBMIT_HANDOFF` call returns the existing handoff id even after the run leaves RUNNING; the RUNNING check applies only to new handoffs.
+- `TOOL_GET_PROJECT_CONTEXT` assumes `TBL_BUSINESS_OBJECTIVE` will have a `PROJECT_ID` column; if it doesn't, the lookup-failed warning is returned.
+- Tested 2026-12-15 with project `DEV-MAHAM-TOOLS` / run `RUN-TEST000001`; all test rows were deleted afterwards, including two `TBL_AUDIT_LOG` rows (exception to the never-delete rule, test data only).
+*
+ïÝ…Ù f951693bb1fd282c209b91deca74907f
+ä
+	README.mdª# Agentic Development Framework â€“ Implementation
+
+Code that Cortex Code generated from the Agentic Delivery Framework skills, for ArisData's internal Snowflake account.
+Segment 1 (Discover & Assess) first. Plan: Segment 1 implementation plan (Maham & Aditya).
+
+## Skills in use
+
+- Source: skills repo
+- Copy lives in `.snowflake/cortex/skills/` (Cortex Code reads it from here)
+- Skill fixes: change the skills repo first, copy the file here, regenerate, commit both together
+
+## Placeholders
+
+| Placeholder | Value |
+| --- | --- |
+| `<AGENT_DB>` | `DB_AGENTIC_FW` |
+| `<AGENT_SCHEMA>` | `SCH_AGENTIC_FW` |
+| `<AGENT_WH>` | `WH_AGENTIC_FW` (XSMALL, auto-suspend 60 s) |
+| `LLM_MODEL` | `claude-sonnet-4-5` |
+
+## Schema names
+
+| In the skills | In this account |
+| --- | --- |
+| `CONTROL` | `SCH_CONTROL` |
+| `DECISIONS` | `SCH_DECISIONS` |
+| `APP` | `SCH_APP` |
+| `<AGENT_SCHEMA>` | `SCH_AGENTIC_FW` |
+| `REQUIREMENTS` | `SCH_REQUIREMENTS` |
+| `DISCOVERY` | `SCH_DISCOVERY` |
+| `ASSESSMENT` | `SCH_ASSESSMENT` |
+
+
+
+## Roles
+
+| Role | Used for |
+| --- | --- |
+| `FW_ADMIN` | Build and own all framework objects |
+| `FW_AGENT_SERVICE` | Runs agents, tools and the dispatcher task; can read but never write SCH_DECISIONS |
+| `FW_LEAD_VALIDATOR` | Segment 1 approver; creates and starts projects |
+| `FW_READER` | Read-only |
+
+Both developers hold FW_ADMIN and FW_LEAD_VALIDATOR. Build as FW_ADMIN, approve as FW_LEAD_VALIDATOR.
+
+## Repo layout
+
+| Folder | Contents |
+| --- | --- |
+| `00-environment/` | Roles, grants, warehouse, database, schemas |
+| `00-platform/control-plane/` | Control tables, stream, config seed, views, grants |
+| `00-platform/shared-tools/` | get_project_context, submit_handoff, log_step |
+| `00-platform/runtime-procedures/` | Run, dispatch, decide, route, skip/reopen/retry, project procedures |
+| `01-discover-and-assess/` | Requirements, Discovery and Data Assessment agents |
+| `seeds/` | DEV SEED scripts, clean and pilot datasets |*
+ÝÓ…Ù 0897223c060c287821be44d7259f06df
 þ8
 a.snowflake/cortex/skills/00-platform/orchestration/references/orchestration-runtime-procedures.mdì7---
 name: orchestration-runtime-procedures
@@ -226,69 +370,6 @@ This applies to DDL, grants, procedure bodies, tool identifiers in tool_resource
 - Confirm Cortex Agents, AI functions and Cortex Search are available in the client's region before building.
 *
 ñ¤…Ù 39b37f664f1154b0163c0d2818feca8c
-ï
-_internal/object-catalog.md£# Agentic Framework Object Catalog (internal)
-
-Personal reference for objects built in `DB_AGENTIC_FW`. Not committed to git (`_internal/` is in `.gitignore`).
-
-Conventions: schemas `SCH_`, tables `TBL_`, views `VW_`. Streams keep their skill names.
-
-## Control plane
-
-Source SQL: `00-platform/control-plane/01_tables.sql` â€“ `05_grants.sql`.
-
-### Tables
-
-| Table | What it stores |
-| --- | --- |
-| `SCH_CONTROL.TBL_FRAMEWORK_CONFIG` | Framework settings as key/value pairs: LLM model, chunk size and overlap, extraction batch sizes, usage look-back days, classification sampling and auto-tagging. 9 rows seeded. |
-| `SCH_CONTROL.TBL_PROJECT` | One row per client project: name, client, status (ACTIVE / ON_HOLD / AWAITING_NEXT_SEGMENT / COMPLETED) and current segment. App-created only (`SP_CREATE_PROJECT`). |
-| `SCH_CONTROL.TBL_PROJECT_ROLE_MAP` | Which roles can access each project (project â†’ role). |
-| `SCH_CONTROL.TBL_SEGMENT` | Framework segments (e.g. "Discover & Assess"): number, name, owner role, active flag. |
-| `SCH_CONTROL.TBL_AGENT_REGISTRY` | Every agent: Cortex Agent FQN, segment and order, approver role, optional gate procedure, task prompt, review-app screen key. |
-| `SCH_CONTROL.TBL_SEGMENT_ROUTING` | Agent-to-agent routes (who runs next after approval). `START` marks the entry point. |
-| `SCH_CONTROL.TBL_AGENT_RUN_REQUEST` | The queue. Each row asks for an agent to run on a project: INITIAL, REVISION (with reviewer comments) or REOPEN. Its stream triggers dispatch. |
-| `SCH_CONTROL.TBL_DISPATCH_LOG` | How the dispatcher handled each request: pick-up time, run started, outcome, details. |
-| `SCH_CONTROL.TBL_AGENT_RUNS` | Every agent execution: attempt number, status (RUNNING / COMPLETED / NO_HANDOFF / FAILED), thread and message IDs, full request and response, error, timings. |
-| `SCH_CONTROL.TBL_AGENT_THREADS` | Persistent Cortex Agent thread per project and agent, plus last assistant message ID, so later runs continue the same conversation. |
-| `SCH_CONTROL.TBL_HANDOFFS` | What an agent submits for review: outcome (COMPLETE / PARTIAL / BLOCKED), summary, payload, open questions. |
-| `SCH_CONTROL.TBL_AUDIT_LOG` | Every run, tool step, handoff, decision and routing event, with actor, role and details. Never updated or deleted. |
-| `SCH_DECISIONS.TBL_APPROVALS` | Human review decisions on handoffs (APPROVE / MODIFY / REJECT / SKIP / SUPERSEDED), with comments, who decided and under which role. Never updated or deleted. Agents read only. |
-
-### Stream
-
-| Stream | Purpose |
-| --- | --- |
-| `SCH_CONTROL.AGENT_RUN_REQUEST_STREAM` | Append-only stream on `TBL_AGENT_RUN_REQUEST`; signals new run requests to the dispatcher. SELECT granted to `FW_AGENT_SERVICE`. |
-
-### Views
-
-| View | What it shows |
-| --- | --- |
-| `SCH_CONTROL.VW_HANDOFF_STATUS` | Each handoff with its latest review decision (`REVIEW_STATUS`, or PENDING_REVIEW). |
-| `SCH_CONTROL.VW_AGENT_STAGE_STATUS` | Where each agent stands on each project: QUEUED, SKIPPED, RUNNING, FAILED, review status, or NOT_STARTED; plus last run, handoff, comments and skip reason. |
-| `SCH_CONTROL.VW_REVIEW_QUEUE` | Latest pending handoff per project and agent, with approver role, project name, summary, payload, open questions. |
-
-### Flow
-
-1. A request lands in `TBL_AGENT_RUN_REQUEST`.
-2. The dispatcher records it in `TBL_DISPATCH_LOG` and starts a run in `TBL_AGENT_RUNS`, using the thread in `TBL_AGENT_THREADS`.
-3. The agent writes its result to `TBL_HANDOFFS`.
-4. A reviewer decides in `TBL_APPROVALS`.
-5. `TBL_SEGMENT_ROUTING` picks the next agent.
-6. `TBL_AUDIT_LOG` records each step.
-
-### Grants
-
-- `FW_LEAD_VALIDATOR`: INSERT on `TBL_AGENT_RUN_REQUEST`, `TBL_AUDIT_LOG`, `TBL_APPROVALS`; UPDATE on `TBL_PROJECT`.
-- `FW_AGENT_SERVICE`: DML on all `SCH_CONTROL` tables (future grants); SELECT only on `SCH_DECISIONS`.
-- `FW_READER`: SELECT on tables and views in both schemas (future grants).
-
-### Open items
-
-- `FW_LEAD_VALIDATOR` and `FW_AGENT_SERVICE` have no USAGE on `WH_AGENTIC_FW`.
-*
-æŒ…Ù 7b4b761361f6f474a9db77ceba297e4b
 á
 s.snowflake/cortex/skills/01-discover-and-assess/01-requirements-agent/references/requirements-governance-lineage.md½---
 name: requirements-governance-lineage
@@ -3134,13 +3215,923 @@ Each agent has the following references:
 - Non-Snowflake sources need an Openflow flow or export to land metadata, and their data must be in Snowflake before assessment.
 *
 €È€Ù 5eb5c37f26445adc2814a6792baf0fc6
-œ
-	README.mdc# Agentic-Development-Framework-Implementation
-End-to-end implementation of the Agentic Framework.
+
+400-platform/runtime-procedures/07_sp_retry_agent.sql«-- Orchestrator: the approver retries a failed or stuck stage. REVISION if a handoff exists, else INITIAL.
+USE ROLE FW_ADMIN;
+USE WAREHOUSE WH_AGENTIC_FW;
+
+CREATE OR REPLACE PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_RETRY_AGENT(
+    PROJECT_ID VARCHAR,
+    AGENT_NAME VARCHAR,
+    COMMENTS VARCHAR DEFAULT NULL
+)
+RETURNS VARCHAR
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    v_role VARCHAR;
+    v_projects NUMBER;
+    v_handoffs NUMBER;
+    v_mode VARCHAR;
+    v_comment VARCHAR;
+BEGIN
+    SELECT MAX(APPROVER_ROLE) INTO :v_role
+      FROM DB_AGENTIC_FW.SCH_CONTROL.TBL_AGENT_REGISTRY WHERE AGENT_NAME = :AGENT_NAME;
+    IF (v_role IS NULL) THEN
+        RETURN OBJECT_CONSTRUCT('status', 'ERROR',
+            'message', 'Agent ' || COALESCE(:AGENT_NAME, '') || ' is not in TBL_AGENT_REGISTRY.')::VARCHAR;
+    END IF;
+    IF (NOT IS_ROLE_IN_SESSION(:v_role)) THEN
+        RETURN OBJECT_CONSTRUCT('status', 'REFUSED',
+            'message', 'Role ' || :v_role || ' must be in session to retry ' || :AGENT_NAME || '.')::VARCHAR;
+    END IF;
+
+    SELECT COUNT(*) INTO :v_projects FROM DB_AGENTIC_FW.SCH_CONTROL.TBL_PROJECT WHERE PROJECT_ID = :PROJECT_ID;
+    IF (v_projects = 0) THEN
+        RETURN OBJECT_CONSTRUCT('status', 'ERROR',
+            'message', 'Project ' || COALESCE(:PROJECT_ID, '') || ' does not exist.')::VARCHAR;
+    END IF;
+
+    SELECT COUNT(*) INTO :v_handoffs FROM DB_AGENTIC_FW.SCH_CONTROL.TBL_HANDOFFS
+     WHERE PROJECT_ID = :PROJECT_ID AND AGENT_NAME = :AGENT_NAME;
+    v_mode := IFF(v_handoffs > 0, 'REVISION', 'INITIAL');
+    v_comment := 'Resume after the previous run did not finish: continue from saved progress.'
+        || IFF(COALESCE(TRIM(:COMMENTS), '') = '', '', ' ' || :COMMENTS);
+
+    INSERT INTO DB_AGENTIC_FW.SCH_CONTROL.TBL_AGENT_RUN_REQUEST (PROJECT_ID, AGENT_NAME, RUN_MODE, REVIEWER_COMMENTS)
+    VALUES (:PROJECT_ID, :AGENT_NAME, :v_mode, :v_comment);
+
+    INSERT INTO DB_AGENTIC_FW.SCH_CONTROL.TBL_AUDIT_LOG (PROJECT_ID, AGENT_NAME, EVENT_TYPE, DETAIL)
+    SELECT :PROJECT_ID, :AGENT_NAME, 'RETRY', OBJECT_CONSTRUCT('run_mode', :v_mode, 'comments', :COMMENTS);
+
+    RETURN OBJECT_CONSTRUCT('status', 'QUEUED', 'agent_name', :AGENT_NAME, 'run_mode', :v_mode)::VARCHAR;
+END;
+$$;
 *
-î»ÿØ 4c9ce3a44cb8c4a55fb681a584643925
-ž
-800-platform/shared-tools/01_tool_get_project_context.sql³-- Shared tool: agent briefing for a project.
+Ñ´‹Ù e8b4adabe5b7a1cb3e179d4fd1b0f2b7
+â
+700-platform/runtime-procedures/08_sp_create_project.sqlú-- Orchestrator: the app entry point that creates a project. Runs as owner (FW_ADMIN) so callers
+-- need no direct INSERT on TBL_PROJECT or TBL_PROJECT_ROLE_MAP.
+USE ROLE FW_ADMIN;
+USE WAREHOUSE WH_AGENTIC_FW;
+
+CREATE OR REPLACE PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_CREATE_PROJECT(
+    PROJECT_NAME VARCHAR,
+    CLIENT_NAME VARCHAR,
+    DESCRIPTION VARCHAR DEFAULT NULL
+)
+RETURNS VARCHAR
+LANGUAGE SQL
+EXECUTE AS OWNER
+AS
+$$
+DECLARE
+    v_project_id VARCHAR;
+    v_roles NUMBER;
+BEGIN
+    IF (COALESCE(TRIM(:PROJECT_NAME), '') = '') THEN
+        RETURN OBJECT_CONSTRUCT('status', 'ERROR', 'message', 'PROJECT_NAME is required.')::VARCHAR;
+    END IF;
+    IF (COALESCE(TRIM(:CLIENT_NAME), '') = '') THEN
+        RETURN OBJECT_CONSTRUCT('status', 'ERROR', 'message', 'CLIENT_NAME is required.')::VARCHAR;
+    END IF;
+
+    v_project_id := 'PRJ-' || UPPER(SUBSTR(REPLACE(UUID_STRING(), '-', ''), 1, 10));
+
+    INSERT INTO DB_AGENTIC_FW.SCH_CONTROL.TBL_PROJECT (PROJECT_ID, PROJECT_NAME, CLIENT_NAME, DESCRIPTION)
+    VALUES (:v_project_id, TRIM(:PROJECT_NAME), TRIM(:CLIENT_NAME), :DESCRIPTION);
+
+    INSERT INTO DB_AGENTIC_FW.SCH_CONTROL.TBL_PROJECT_ROLE_MAP (PROJECT_ID, ROLE_NAME)
+    SELECT :v_project_id, ROLE_NAME FROM (
+        SELECT OWNER_ROLE AS ROLE_NAME FROM DB_AGENTIC_FW.SCH_CONTROL.TBL_SEGMENT WHERE IS_ACTIVE
+        UNION
+        SELECT 'FW_READER'
+    );
+    v_roles := SQLROWCOUNT;
+
+    INSERT INTO DB_AGENTIC_FW.SCH_CONTROL.TBL_AUDIT_LOG (PROJECT_ID, EVENT_TYPE, DETAIL)
+    SELECT :v_project_id, 'PROJECT_CREATED',
+           OBJECT_CONSTRUCT('project_name', TRIM(:PROJECT_NAME), 'client_name', TRIM(:CLIENT_NAME),
+                            'roles_mapped', :v_roles);
+
+    RETURN OBJECT_CONSTRUCT('status', 'CREATED', 'project_id', :v_project_id)::VARCHAR;
+END;
+$$;
+*
+Ñ´‹Ù 2c949b0268b1fbdd3baf615aa774a330
+¾
+600-platform/runtime-procedures/09_sp_start_project.sql×-- Orchestrator: start a new project by queueing every active START target in TBL_SEGMENT_ROUTING.
+USE ROLE FW_ADMIN;
+USE WAREHOUSE WH_AGENTIC_FW;
+
+CREATE OR REPLACE PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_START_PROJECT(
+    PROJECT_ID VARCHAR
+)
+RETURNS VARCHAR
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    v_status VARCHAR;
+    v_targets NUMBER;
+    v_allowed NUMBER;
+    v_requests NUMBER;
+    v_queued NUMBER;
+BEGIN
+    SELECT MAX(STATUS) INTO :v_status FROM DB_AGENTIC_FW.SCH_CONTROL.TBL_PROJECT WHERE PROJECT_ID = :PROJECT_ID;
+    IF (v_status IS NULL) THEN
+        RETURN OBJECT_CONSTRUCT('status', 'ERROR',
+            'message', 'Project ' || COALESCE(:PROJECT_ID, '') || ' does not exist.')::VARCHAR;
+    END IF;
+
+    SELECT COUNT(*), COUNT_IF(IS_ROLE_IN_SESSION(G.APPROVER_ROLE))
+      INTO :v_targets, :v_allowed
+      FROM DB_AGENTIC_FW.SCH_CONTROL.TBL_SEGMENT_ROUTING R
+      JOIN DB_AGENTIC_FW.SCH_CONTROL.TBL_AGENT_REGISTRY G ON G.AGENT_NAME = R.TO_AGENT
+     WHERE R.FROM_AGENT = 'START' AND R.IS_ACTIVE AND G.IS_ACTIVE;
+    IF (v_targets = 0) THEN
+        RETURN OBJECT_CONSTRUCT('status', 'ERROR',
+            'message', 'No active START targets in TBL_SEGMENT_ROUTING. Register a segment before starting projects.')::VARCHAR;
+    END IF;
+    IF (v_allowed = 0) THEN
+        RETURN OBJECT_CONSTRUCT('status', 'REFUSED',
+            'message', 'The approver role of a START agent must be in session to start a project.')::VARCHAR;
+    END IF;
+    IF (v_status <> 'ACTIVE') THEN
+        RETURN OBJECT_CONSTRUCT('status', 'ERROR',
+            'message', 'Project ' || :PROJECT_ID || ' is ' || :v_status || ', not ACTIVE.')::VARCHAR;
+    END IF;
+
+    SELECT COUNT(*) INTO :v_requests FROM DB_AGENTIC_FW.SCH_CONTROL.TBL_AGENT_RUN_REQUEST WHERE PROJECT_ID = :PROJECT_ID;
+    IF (v_requests > 0) THEN
+        RETURN OBJECT_CONSTRUCT('status', 'ERROR',
+            'message', 'Project ' || :PROJECT_ID || ' has already been started.')::VARCHAR;
+    END IF;
+
+    INSERT INTO DB_AGENTIC_FW.SCH_CONTROL.TBL_AGENT_RUN_REQUEST (PROJECT_ID, AGENT_NAME, RUN_MODE)
+    SELECT :PROJECT_ID, R.TO_AGENT, 'INITIAL'
+      FROM DB_AGENTIC_FW.SCH_CONTROL.TBL_SEGMENT_ROUTING R
+      JOIN DB_AGENTIC_FW.SCH_CONTROL.TBL_AGENT_REGISTRY G ON G.AGENT_NAME = R.TO_AGENT
+     WHERE R.FROM_AGENT = 'START' AND R.IS_ACTIVE AND G.IS_ACTIVE;
+    v_queued := SQLROWCOUNT;
+
+    INSERT INTO DB_AGENTIC_FW.SCH_CONTROL.TBL_AUDIT_LOG (PROJECT_ID, EVENT_TYPE, DETAIL)
+    SELECT :PROJECT_ID, 'PROJECT_STARTED', OBJECT_CONSTRUCT('queued', :v_queued);
+
+    RETURN OBJECT_CONSTRUCT('status', 'STARTED', 'project_id', :PROJECT_ID, 'queued', :v_queued)::VARCHAR;
+END;
+$$;
+*
+Ñ´‹Ù a4cc2fb607aef154f860fcffdb36a0ff
+ö
+*00-platform/runtime-procedures/10_task.sql›-- Orchestrator: dispatcher task. Owned by FW_AGENT_SERVICE so every agent tool runs as that role.
+-- Left SUSPENDED: resume as FW_AGENT_SERVICE only after the first segment is registered.
+USE ROLE FW_ADMIN;
+USE WAREHOUSE WH_AGENTIC_FW;
+
+CREATE OR REPLACE TASK DB_AGENTIC_FW.SCH_CONTROL.TSK_DISPATCH_AGENT_RUNS
+    WAREHOUSE = WH_AGENTIC_FW
+    SCHEDULE = '1 MINUTE'
+    USER_TASK_TIMEOUT_MS = 21600000
+    WHEN SYSTEM$STREAM_HAS_DATA('DB_AGENTIC_FW.SCH_CONTROL.AGENT_RUN_REQUEST_STREAM')
+AS
+    CALL DB_AGENTIC_FW.SCH_CONTROL.SP_DISPATCH();
+
+GRANT OWNERSHIP ON TASK DB_AGENTIC_FW.SCH_CONTROL.TSK_DISPATCH_AGENT_RUNS
+    TO ROLE FW_AGENT_SERVICE COPY CURRENT GRANTS;
+*
+Ñ´‹Ù 81f4dd496cc7548a78013d70f27566fb
+“
+,00-platform/runtime-procedures/11_grants.sql¶-- Orchestrator grants. Rerun whenever procedures 4 to 10 are recreated.
+-- Segment owner roles get the human-action procedures. FW_AGENT_SERVICE gets them through the
+-- CONTROL future grants, so revoke them: agents must never decide, skip, reopen, retry or start.
+USE ROLE FW_ADMIN;
+USE WAREHOUSE WH_AGENTIC_FW;
+
+GRANT USAGE ON PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_RECORD_DECISION(VARCHAR, VARCHAR, VARCHAR) TO ROLE FW_LEAD_VALIDATOR;
+GRANT USAGE ON PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_ROUTE_AFTER(VARCHAR, VARCHAR) TO ROLE FW_LEAD_VALIDATOR;
+GRANT USAGE ON PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_SKIP_AGENT(VARCHAR, VARCHAR, VARCHAR) TO ROLE FW_LEAD_VALIDATOR;
+GRANT USAGE ON PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_REOPEN_AGENT(VARCHAR, VARCHAR, VARCHAR) TO ROLE FW_LEAD_VALIDATOR;
+GRANT USAGE ON PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_RETRY_AGENT(VARCHAR, VARCHAR, VARCHAR) TO ROLE FW_LEAD_VALIDATOR;
+GRANT USAGE ON PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_CREATE_PROJECT(VARCHAR, VARCHAR, VARCHAR) TO ROLE FW_LEAD_VALIDATOR;
+GRANT USAGE ON PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_START_PROJECT(VARCHAR) TO ROLE FW_LEAD_VALIDATOR;
+
+REVOKE USAGE ON PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_RECORD_DECISION(VARCHAR, VARCHAR, VARCHAR) FROM ROLE FW_AGENT_SERVICE;
+REVOKE USAGE ON PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_ROUTE_AFTER(VARCHAR, VARCHAR) FROM ROLE FW_AGENT_SERVICE;
+REVOKE USAGE ON PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_SKIP_AGENT(VARCHAR, VARCHAR, VARCHAR) FROM ROLE FW_AGENT_SERVICE;
+REVOKE USAGE ON PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_REOPEN_AGENT(VARCHAR, VARCHAR, VARCHAR) FROM ROLE FW_AGENT_SERVICE;
+REVOKE USAGE ON PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_RETRY_AGENT(VARCHAR, VARCHAR, VARCHAR) FROM ROLE FW_AGENT_SERVICE;
+REVOKE USAGE ON PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_CREATE_PROJECT(VARCHAR, VARCHAR, VARCHAR) FROM ROLE FW_AGENT_SERVICE;
+REVOKE USAGE ON PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_START_PROJECT(VARCHAR) FROM ROLE FW_AGENT_SERVICE;
+*
+Ñ´‹Ù d8c5863f72906561f000fcd603f7f4fa
+Ó 
+500-platform/runtime-procedures/06_sp_reopen_agent.sqlí-- Orchestrator: scope change. Supersede approved downstream stages and rerun the agent in REOPEN mode.
+USE ROLE FW_ADMIN;
+USE WAREHOUSE WH_AGENTIC_FW;
+
+CREATE OR REPLACE PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_REOPEN_AGENT(
+    PROJECT_ID VARCHAR,
+    AGENT_NAME VARCHAR,
+    REASON VARCHAR
+)
+RETURNS VARCHAR
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'main'
+EXECUTE AS CALLER
+AS
+$$
+import json
+
+C = "DB_AGENTIC_FW.SCH_CONTROL"
+D = "DB_AGENTIC_FW.SCH_DECISIONS"
+
+
+def _out(status, **kw):
+    return json.dumps({"status": status, **kw}, default=str)
+
+
+def main(session, project_id, agent_name, reason):
+    try:
+        return _reopen(session, project_id, agent_name, reason)
+    except Exception as exc:
+        return _out("ERROR", message=str(exc)[:4000])
+
+
+def _downstream(session, agent_name):
+    edges = session.sql(f"SELECT FROM_AGENT, TO_AGENT FROM {C}.TBL_SEGMENT_ROUTING").collect()
+    children = {}
+    for e in edges:
+        children.setdefault(e["FROM_AGENT"], []).append(e["TO_AGENT"])
+    seen, stack = [], list(children.get(agent_name, []))
+    while stack:
+        a = stack.pop(0)
+        if a == agent_name or a in seen:
+            continue
+        seen.append(a)
+        stack.extend(children.get(a, []))
+    return seen
+
+
+def _reopen(session, project_id, agent_name, reason):
+    if session.sql("SELECT CURRENT_ROLE() AS R").collect()[0]["R"] == "FW_AGENT_SERVICE":
+        return _out("REFUSED", message="FW_AGENT_SERVICE cannot reopen stages.")
+    if not (reason or "").strip():
+        return _out("ERROR", message="REASON is required.")
+
+    reg = session.sql(
+        f"SELECT APPROVER_ROLE, SEGMENT_NO FROM {C}.TBL_AGENT_REGISTRY WHERE AGENT_NAME = ?",
+        params=[agent_name],
+    ).collect()
+    if not reg:
+        return _out("ERROR", message=f"Agent {agent_name} is not in TBL_AGENT_REGISTRY.")
+    approver_role, segment_no = reg[0]["APPROVER_ROLE"], int(reg[0]["SEGMENT_NO"])
+    if not session.sql("SELECT IS_ROLE_IN_SESSION(?) AS OK", params=[approver_role]).collect()[0]["OK"]:
+        return _out("REFUSED", message=f"Role {approver_role} must be in session to reopen {agent_name}.")
+
+    if not session.sql(
+        f"SELECT 1 FROM {C}.TBL_PROJECT WHERE PROJECT_ID = ?", params=[project_id]
+    ).collect():
+        return _out("ERROR", message=f"Project {project_id} does not exist.")
+
+    superseded = []
+    for downstream in _downstream(session, agent_name):
+        latest = session.sql(
+            f"SELECT H.HANDOFF_ID, A.DECISION FROM {C}.TBL_HANDOFFS H "
+            f"LEFT JOIN {D}.TBL_APPROVALS A ON A.HANDOFF_ID = H.HANDOFF_ID "
+            "WHERE H.PROJECT_ID = ? AND H.AGENT_NAME = ? "
+            "ORDER BY H.SUBMITTED_AT DESC, A.DECIDED_AT DESC NULLS LAST LIMIT 1",
+            params=[project_id, downstream],
+        ).collect()
+        if latest and latest[0]["DECISION"] == "APPROVE":
+            session.sql(
+                f"INSERT INTO {D}.TBL_APPROVALS (PROJECT_ID, AGENT_NAME, HANDOFF_ID, DECISION, COMMENTS) "
+                "VALUES (?, ?, ?, 'SUPERSEDED', ?)",
+                params=[project_id, downstream, latest[0]["HANDOFF_ID"],
+                        f"Superseded: {agent_name} reopened. {reason}"],
+            ).collect()
+            superseded.append(downstream)
+
+    session.sql(
+        f"UPDATE {C}.TBL_PROJECT SET STATUS = 'ACTIVE', CURRENT_SEGMENT = ?, UPDATED_AT = SYSDATE() "
+        "WHERE PROJECT_ID = ?",
+        params=[segment_no, project_id],
+    ).collect()
+    session.sql(
+        f"INSERT INTO {C}.TBL_AGENT_RUN_REQUEST (PROJECT_ID, AGENT_NAME, RUN_MODE, REVIEWER_COMMENTS) "
+        "VALUES (?, ?, 'REOPEN', ?)",
+        params=[project_id, agent_name, reason],
+    ).collect()
+    session.sql(
+        f"INSERT INTO {C}.TBL_AUDIT_LOG (PROJECT_ID, AGENT_NAME, EVENT_TYPE, DETAIL) "
+        "SELECT ?, ?, 'REOPEN', PARSE_JSON(?)",
+        params=[project_id, agent_name, json.dumps({"reason": reason, "superseded": superseded})],
+    ).collect()
+    return _out("REOPENED", agent_name=agent_name, superseded=superseded)
+$$;
+*
+¥´‹Ù 4fc1fbff3db57d02214ef3a6cdfdeddc
+º
+300-platform/runtime-procedures/05_sp_skip_agent.sqlÖ-- Orchestrator: the approver skips an agent's stage, with a reason, and routing continues.
+USE ROLE FW_ADMIN;
+USE WAREHOUSE WH_AGENTIC_FW;
+
+CREATE OR REPLACE PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_SKIP_AGENT(
+    PROJECT_ID VARCHAR,
+    AGENT_NAME VARCHAR,
+    REASON VARCHAR
+)
+RETURNS VARCHAR
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'main'
+EXECUTE AS CALLER
+AS
+$$
+import json
+
+C = "DB_AGENTIC_FW.SCH_CONTROL"
+D = "DB_AGENTIC_FW.SCH_DECISIONS"
+
+
+def _out(status, **kw):
+    return json.dumps({"status": status, **kw}, default=str)
+
+
+def main(session, project_id, agent_name, reason):
+    try:
+        return _skip(session, project_id, agent_name, reason)
+    except Exception as exc:
+        return _out("ERROR", message=str(exc)[:4000])
+
+
+def _skip(session, project_id, agent_name, reason):
+    if session.sql("SELECT CURRENT_ROLE() AS R").collect()[0]["R"] == "FW_AGENT_SERVICE":
+        return _out("REFUSED", message="FW_AGENT_SERVICE cannot skip stages.")
+    if not (reason or "").strip():
+        return _out("ERROR", message="REASON is required.")
+
+    reg = session.sql(
+        f"SELECT APPROVER_ROLE FROM {C}.TBL_AGENT_REGISTRY WHERE AGENT_NAME = ?", params=[agent_name]
+    ).collect()
+    if not reg:
+        return _out("ERROR", message=f"Agent {agent_name} is not in TBL_AGENT_REGISTRY.")
+    approver_role = reg[0]["APPROVER_ROLE"]
+    if not session.sql("SELECT IS_ROLE_IN_SESSION(?) AS OK", params=[approver_role]).collect()[0]["OK"]:
+        return _out("REFUSED", message=f"Role {approver_role} must be in session to skip {agent_name}.")
+
+    if not session.sql(
+        f"SELECT 1 FROM {C}.TBL_PROJECT WHERE PROJECT_ID = ?", params=[project_id]
+    ).collect():
+        return _out("ERROR", message=f"Project {project_id} does not exist.")
+
+    running = session.sql(
+        f"SELECT COUNT(*) AS N FROM {C}.TBL_AGENT_RUNS WHERE PROJECT_ID = ? AND AGENT_NAME = ? "
+        "AND STATUS = 'RUNNING'",
+        params=[project_id, agent_name],
+    ).collect()[0]["N"]
+    if running:
+        return _out("ERROR", message=f"{agent_name} is RUNNING for {project_id}; wait for it to finish.")
+
+    session.sql(
+        f"INSERT INTO {D}.TBL_APPROVALS (PROJECT_ID, AGENT_NAME, HANDOFF_ID, DECISION, COMMENTS) "
+        "VALUES (?, ?, NULL, 'SKIP', ?)",
+        params=[project_id, agent_name, reason],
+    ).collect()
+    session.sql(
+        f"INSERT INTO {C}.TBL_AUDIT_LOG (PROJECT_ID, AGENT_NAME, EVENT_TYPE, DETAIL) "
+        "SELECT ?, ?, 'SKIP', PARSE_JSON(?)",
+        params=[project_id, agent_name, json.dumps({"reason": reason})],
+    ).collect()
+    route = json.loads(session.call(f"{C}.SP_ROUTE_AFTER", project_id, agent_name))
+    return _out("SKIPPED", agent_name=agent_name, route=route)
+$$;
+*
+•´‹Ù e06535872d9038b7fff60bd18c3909cc
+¢+
+800-platform/runtime-procedures/04_sp_record_decision.sql¹*-- Orchestrator: the approval button. Records APPROVE / MODIFY / REJECT on an agent's latest handoff.
+-- A NULL GATE_PROCEDURE means there is no gate, so APPROVE is treated as passing it.
+USE ROLE FW_ADMIN;
+USE WAREHOUSE WH_AGENTIC_FW;
+
+CREATE OR REPLACE PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_RECORD_DECISION(
+    HANDOFF_ID VARCHAR,
+    DECISION VARCHAR,
+    COMMENTS VARCHAR DEFAULT NULL
+)
+RETURNS VARCHAR
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'main'
+EXECUTE AS CALLER
+AS
+$$
+import json
+import re
+
+C = "DB_AGENTIC_FW.SCH_CONTROL"
+D = "DB_AGENTIC_FW.SCH_DECISIONS"
+VALID_DECISIONS = ("APPROVE", "MODIFY", "REJECT")
+PROC_PATTERN = re.compile(r'^[A-Za-z0-9_$."!]+$')
+
+
+def _out(status, **kw):
+    return json.dumps({"status": status, **kw}, default=str)
+
+
+def _audit(session, project_id, run_id, agent_name, event_type, detail):
+    session.sql(
+        f"INSERT INTO {C}.TBL_AUDIT_LOG (PROJECT_ID, RUN_ID, AGENT_NAME, EVENT_TYPE, DETAIL) "
+        "SELECT ?, ?, ?, ?, PARSE_JSON(?)",
+        params=[project_id, run_id, agent_name, event_type, json.dumps(detail, default=str)],
+    ).collect()
+
+
+def main(session, handoff_id, decision, comments=None):
+    try:
+        return _decide(session, handoff_id, decision, comments)
+    except Exception as exc:
+        return _out("ERROR", message=str(exc)[:4000])
+
+
+def _decide(session, handoff_id, decision, comments):
+    if session.sql("SELECT CURRENT_ROLE() AS R").collect()[0]["R"] == "FW_AGENT_SERVICE":
+        return _out("REFUSED", message="FW_AGENT_SERVICE cannot record human decisions.")
+
+    decision = (decision or "").strip().upper()
+    if decision not in VALID_DECISIONS:
+        return _out("ERROR", message=f"DECISION must be one of {', '.join(VALID_DECISIONS)}.")
+
+    h = session.sql(
+        f"SELECT RUN_ID, PROJECT_ID, AGENT_NAME FROM {C}.TBL_HANDOFFS WHERE HANDOFF_ID = ?",
+        params=[handoff_id],
+    ).collect()
+    if not h:
+        return _out("ERROR", message=f"Handoff {handoff_id} does not exist.")
+    run_id, project_id, agent_name = h[0]["RUN_ID"], h[0]["PROJECT_ID"], h[0]["AGENT_NAME"]
+
+    reg = session.sql(
+        f"SELECT APPROVER_ROLE, GATE_PROCEDURE FROM {C}.TBL_AGENT_REGISTRY WHERE AGENT_NAME = ?",
+        params=[agent_name],
+    ).collect()
+    if not reg:
+        return _out("ERROR", message=f"Agent {agent_name} is not in TBL_AGENT_REGISTRY.")
+    approver_role, gate = reg[0]["APPROVER_ROLE"], reg[0]["GATE_PROCEDURE"]
+
+    in_session = session.sql("SELECT IS_ROLE_IN_SESSION(?) AS OK", params=[approver_role]).collect()[0]["OK"]
+    if not in_session:
+        return _out("REFUSED", message=f"Role {approver_role} must be in session to decide for {agent_name}.")
+
+    latest = session.sql(
+        f"SELECT HANDOFF_ID FROM {C}.TBL_HANDOFFS WHERE PROJECT_ID = ? AND AGENT_NAME = ? "
+        "ORDER BY SUBMITTED_AT DESC, HANDOFF_ID DESC LIMIT 1",
+        params=[project_id, agent_name],
+    ).collect()[0]["HANDOFF_ID"]
+    if latest != handoff_id:
+        return _out("ERROR", message=f"Handoff {handoff_id} is not the latest for {agent_name}; review {latest}.")
+
+    decided = session.sql(
+        f"SELECT DECISION FROM {D}.TBL_APPROVALS WHERE HANDOFF_ID = ? ORDER BY DECIDED_AT DESC LIMIT 1",
+        params=[handoff_id],
+    ).collect()
+    if decided:
+        return _out("ERROR", message=f"Handoff {handoff_id} is already decided ({decided[0]['DECISION']}).")
+
+    if decision in ("MODIFY", "REJECT") and not (comments or "").strip():
+        return _out("ERROR", message=f"COMMENTS are required for {decision}.")
+
+    if decision == "APPROVE" and gate:
+        if not PROC_PATTERN.match(gate):
+            return _out("ERROR", message=f"GATE_PROCEDURE for {agent_name} is not a valid identifier.")
+        raw = session.sql(f"CALL {gate}(?, ?)", params=[project_id, handoff_id]).collect()[0][0]
+        try:
+            res = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        except Exception:
+            res = {"ok": False, "message": f"Gate returned non-JSON: {raw}"}
+        if not res.get("ok"):
+            return _out("BLOCKED_BY_GATE", message=res.get("message"), gate=gate)
+
+    session.sql(
+        f"INSERT INTO {D}.TBL_APPROVALS (PROJECT_ID, AGENT_NAME, HANDOFF_ID, DECISION, COMMENTS) "
+        "VALUES (?, ?, ?, ?, ?)",
+        params=[project_id, agent_name, handoff_id, decision, comments],
+    ).collect()
+
+    follow_up = None
+    if decision == "APPROVE":
+        follow_up = json.loads(session.call(f"{C}.SP_ROUTE_AFTER", project_id, agent_name))
+    elif decision == "MODIFY":
+        session.sql(
+            f"INSERT INTO {C}.TBL_AGENT_RUN_REQUEST (PROJECT_ID, AGENT_NAME, RUN_MODE, REVIEWER_COMMENTS) "
+            "VALUES (?, ?, 'REVISION', ?)",
+            params=[project_id, agent_name, comments],
+        ).collect()
+        follow_up = {"queued": agent_name, "run_mode": "REVISION"}
+    else:
+        session.sql(
+            f"UPDATE {C}.TBL_PROJECT SET STATUS = 'ON_HOLD', UPDATED_AT = SYSDATE() WHERE PROJECT_ID = ?",
+            params=[project_id],
+        ).collect()
+        follow_up = {"project_status": "ON_HOLD"}
+
+    _audit(session, project_id, run_id, agent_name, "HUMAN_DECISION",
+           {"handoff_id": handoff_id, "decision": decision, "comments": comments,
+            "gate": gate, "follow_up": follow_up})
+    return _out("RECORDED", decision=decision, handoff_id=handoff_id, follow_up=follow_up)
+$$;
+*
+Š´‹Ù 7db6d947003fd509ddf1ced2803d6895
+¿ 
+400-platform/runtime-procedures/03_sp_route_after.sqlÚ-- Orchestrator: after an agent is approved or skipped, queue every active TO_AGENT from TBL_SEGMENT_ROUTING.
+USE ROLE FW_ADMIN;
+USE WAREHOUSE WH_AGENTIC_FW;
+
+CREATE OR REPLACE PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_ROUTE_AFTER(
+    PROJECT_ID VARCHAR,
+    AGENT_NAME VARCHAR
+)
+RETURNS VARCHAR
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'main'
+EXECUTE AS CALLER
+AS
+$$
+import json
+
+C = "DB_AGENTIC_FW.SCH_CONTROL"
+
+
+def _out(status, **kw):
+    return json.dumps({"status": status, **kw}, default=str)
+
+
+def _audit(session, project_id, agent_name, event_type, detail):
+    session.sql(
+        f"INSERT INTO {C}.TBL_AUDIT_LOG (PROJECT_ID, AGENT_NAME, EVENT_TYPE, DETAIL) "
+        "SELECT ?, ?, ?, PARSE_JSON(?)",
+        params=[project_id, agent_name, event_type, json.dumps(detail, default=str)],
+    ).collect()
+
+
+def main(session, project_id, agent_name):
+    try:
+        return _route(session, project_id, agent_name)
+    except Exception as exc:
+        return _out("ERROR", message=str(exc)[:4000])
+
+
+def _route(session, project_id, agent_name):
+    proj = session.sql(
+        f"SELECT CURRENT_SEGMENT FROM {C}.TBL_PROJECT WHERE PROJECT_ID = ?", params=[project_id]
+    ).collect()
+    if not proj:
+        return _out("ERROR", message=f"Project {project_id} does not exist.")
+    current_segment = int(proj[0]["CURRENT_SEGMENT"])
+
+    targets = session.sql(
+        f"SELECT R.TO_AGENT, R.IS_ACTIVE AND COALESCE(G.IS_ACTIVE, FALSE) AS ACTIVE, G.SEGMENT_NO "
+        f"FROM {C}.TBL_SEGMENT_ROUTING R LEFT JOIN {C}.TBL_AGENT_REGISTRY G ON G.AGENT_NAME = R.TO_AGENT "
+        "WHERE R.FROM_AGENT = ? ORDER BY G.SEGMENT_NO, G.SEQUENCE_NO, R.TO_AGENT",
+        params=[agent_name],
+    ).collect()
+
+    if not targets:
+        session.sql(
+            f"UPDATE {C}.TBL_PROJECT SET STATUS = 'COMPLETED', UPDATED_AT = SYSDATE() WHERE PROJECT_ID = ?",
+            params=[project_id],
+        ).collect()
+        _audit(session, project_id, agent_name, "ROUTE", {"result": "PROJECT_COMPLETED"})
+        return _out("COMPLETED", message=f"No routes after {agent_name}; project completed.")
+
+    active = [t for t in targets if t["ACTIVE"]]
+    if not active:
+        segs = [int(t["SEGMENT_NO"]) for t in targets if t["SEGMENT_NO"] is not None]
+        next_segment = max(min(segs), current_segment + 1) if segs else current_segment + 1
+        session.sql(
+            f"UPDATE {C}.TBL_PROJECT SET STATUS = 'AWAITING_NEXT_SEGMENT', CURRENT_SEGMENT = ?, "
+            "UPDATED_AT = SYSDATE() WHERE PROJECT_ID = ?",
+            params=[next_segment, project_id],
+        ).collect()
+        _audit(session, project_id, agent_name, "ROUTE",
+               {"result": "AWAITING_NEXT_SEGMENT", "next_segment": next_segment,
+                "inactive_targets": [t["TO_AGENT"] for t in targets]})
+        return _out("AWAITING_NEXT_SEGMENT", next_segment=next_segment)
+
+    queued = []
+    for t in active:
+        ran = session.sql(
+            f"SELECT COUNT(*) AS N FROM {C}.TBL_AGENT_RUNS WHERE PROJECT_ID = ? AND AGENT_NAME = ?",
+            params=[project_id, t["TO_AGENT"]],
+        ).collect()[0]["N"] > 0
+        mode = "REOPEN" if ran else "INITIAL"
+        comment = f"Upstream stage {agent_name} was re-approved; update your outputs." if ran else None
+        session.sql(
+            f"INSERT INTO {C}.TBL_AGENT_RUN_REQUEST (PROJECT_ID, AGENT_NAME, RUN_MODE, REVIEWER_COMMENTS) "
+            "VALUES (?, ?, ?, ?)",
+            params=[project_id, t["TO_AGENT"], mode, comment],
+        ).collect()
+        queued.append({"agent_name": t["TO_AGENT"], "run_mode": mode})
+
+    max_segment = max(int(t["SEGMENT_NO"]) for t in active)
+    if max_segment > current_segment:
+        session.sql(
+            f"UPDATE {C}.TBL_PROJECT SET CURRENT_SEGMENT = ?, UPDATED_AT = SYSDATE() WHERE PROJECT_ID = ?",
+            params=[max_segment, project_id],
+        ).collect()
+    _audit(session, project_id, agent_name, "ROUTE", {"result": "QUEUED", "queued": queued})
+    return _out("QUEUED", queued=queued)
+$$;
+*
+ö³‹Ù 7d9f41f98b49d7fcda3dead1eaab75ed
+â
+100-platform/runtime-procedures/02_sp_dispatch.sql€-- Orchestrator: drain the run-request stream into TBL_DISPATCH_LOG and run each pending row.
+-- Called by TSK_DISPATCH_AGENT_RUNS.
+USE ROLE FW_ADMIN;
+USE WAREHOUSE WH_AGENTIC_FW;
+
+CREATE OR REPLACE PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_DISPATCH()
+RETURNS VARCHAR
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'main'
+EXECUTE AS CALLER
+AS
+$$
+import json
+
+C = "DB_AGENTIC_FW.SCH_CONTROL"
+
+
+def main(session):
+    # INSERT ... SELECT from the stream consumes it.
+    session.sql(
+        f"INSERT INTO {C}.TBL_DISPATCH_LOG (REQUEST_ID, PROJECT_ID, AGENT_NAME, RUN_MODE, REVIEWER_COMMENTS, "
+        "REQUESTED_BY, REQUESTED_AT) "
+        "SELECT REQUEST_ID, PROJECT_ID, AGENT_NAME, RUN_MODE, REVIEWER_COMMENTS, REQUESTED_BY, REQUESTED_AT "
+        f"FROM {C}.AGENT_RUN_REQUEST_STREAM WHERE METADATA$ACTION = 'INSERT'"
+    ).collect()
+
+    pending = session.sql(
+        f"SELECT REQUEST_ID, PROJECT_ID, AGENT_NAME, RUN_MODE, REVIEWER_COMMENTS FROM {C}.TBL_DISPATCH_LOG "
+        "WHERE OUTCOME IS NULL ORDER BY REQUESTED_AT, REQUEST_ID"
+    ).collect()
+
+    results = []
+    for row in pending:
+        session.sql(
+            f"UPDATE {C}.TBL_DISPATCH_LOG SET PICKED_AT = SYSDATE() WHERE REQUEST_ID = ?",
+            params=[row["REQUEST_ID"]],
+        ).collect()
+        try:
+            raw = session.call(
+                f"{C}.SP_RUN_AGENT",
+                row["PROJECT_ID"], row["AGENT_NAME"], row["RUN_MODE"], row["REVIEWER_COMMENTS"],
+                row["REQUEST_ID"],
+            )
+            res = json.loads(raw)
+            outcome, run_id = res.get("status", "ERROR"), res.get("run_id")
+            detail = raw
+        except Exception as exc:
+            outcome, run_id, detail = "ERROR", None, str(exc)[:4000]
+        session.sql(
+            f"UPDATE {C}.TBL_DISPATCH_LOG SET OUTCOME = ?, RUN_ID = ?, DETAIL = ? WHERE REQUEST_ID = ?",
+            params=[outcome, run_id, detail, row["REQUEST_ID"]],
+        ).collect()
+        results.append({"request_id": row["REQUEST_ID"], "outcome": outcome, "run_id": run_id})
+
+    return json.dumps({"status": "OK", "dispatched": len(results), "results": results})
+$$;
+*
+æ³‹Ù 08626d002c5302dafa5558bd07b3e22a
+÷E
+200-platform/runtime-procedures/01_sp_run_agent.sql”E-- Orchestrator: run one agent through SNOWFLAKE.CORTEX.DATA_AGENT_RUN on its persistent thread.
+-- First call: no thread in the body, third argument TRUE.
+-- Follow-up: thread_id and parent_message_id (last assistant message id) in the body, only the new
+-- user message, third argument FALSE. Ids come back in metadata.thread_id / metadata.assistant_message_id.
+USE ROLE FW_ADMIN;
+USE WAREHOUSE WH_AGENTIC_FW;
+
+CREATE OR REPLACE PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.SP_RUN_AGENT(
+    PROJECT_ID VARCHAR,
+    AGENT_NAME VARCHAR,
+    RUN_MODE VARCHAR DEFAULT 'INITIAL',
+    REVIEWER_COMMENTS VARCHAR DEFAULT NULL,
+    REQUEST_ID VARCHAR DEFAULT NULL
+)
+RETURNS VARCHAR
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'main'
+EXECUTE AS CALLER
+AS
+$$
+import json
+import re
+import uuid
+
+C = "DB_AGENTIC_FW.SCH_CONTROL"
+VALID_MODES = ("INITIAL", "REVISION", "REOPEN")
+FQN_PATTERN = re.compile(r'^[A-Za-z0-9_$."!]+$')
+DEFAULT_PROMPT = (
+    "Run your full workflow for this project now. Do not ask the user questions: make reasonable "
+    "assumptions and record anything unresolved as open questions. Finish by calling submit_handoff."
+)
+MAX_TEXT = 16000
+
+
+def _out(status, **kw):
+    return json.dumps({"status": status, **kw}, default=str)
+
+
+def _esc(value):
+    return value.replace("\\", "\\\\").replace("'", "''")
+
+
+def _audit(session, project_id, run_id, agent_name, event_type, detail):
+    session.sql(
+        f"INSERT INTO {C}.TBL_AUDIT_LOG (PROJECT_ID, RUN_ID, AGENT_NAME, EVENT_TYPE, DETAIL) "
+        "SELECT ?, ?, ?, ?, PARSE_JSON(?)",
+        params=[project_id, run_id, agent_name, event_type, json.dumps(detail, default=str)],
+    ).collect()
+
+
+def _call_agent(session, fqn, body, create_thread):
+    flag = "TRUE" if create_thread else "FALSE"
+    row = session.sql(
+        f"SELECT SNOWFLAKE.CORTEX.DATA_AGENT_RUN('{_esc(fqn)}', '{_esc(json.dumps(body))}', {flag}) AS R"
+    ).collect()[0]
+    raw = row["R"]
+    return json.loads(raw) if isinstance(raw, str) else raw
+
+
+def _body(message, thread):
+    body = {"messages": [{"role": "user", "content": [{"type": "text", "text": message}]}]}
+    if thread:
+        body["thread_id"] = int(thread["THREAD_ID"])
+        body["parent_message_id"] = int(thread["LAST_ASSISTANT_MESSAGE_ID"])
+    return body
+
+
+def _response_text(resp):
+    parts = []
+    for item in (resp or {}).get("content") or []:
+        if isinstance(item, dict) and item.get("type") == "text" and item.get("text"):
+            parts.append(item["text"])
+    return "\n".join(parts)[:MAX_TEXT]
+
+
+def main(session, project_id, agent_name, run_mode="INITIAL", reviewer_comments=None, request_id=None):
+    try:
+        return _run(session, project_id, agent_name, run_mode, reviewer_comments, request_id)
+    except Exception as exc:
+        return _out("ERROR", message=str(exc)[:4000])
+
+
+def _run(session, project_id, agent_name, run_mode, reviewer_comments, request_id):
+    run_mode = (run_mode or "INITIAL").strip().upper()
+    if run_mode not in VALID_MODES:
+        return _out("ERROR", message=f"RUN_MODE must be one of {', '.join(VALID_MODES)}.")
+
+    reg = session.sql(
+        f"SELECT AGENT_FQN, TASK_PROMPT FROM {C}.TBL_AGENT_REGISTRY WHERE AGENT_NAME = ? AND IS_ACTIVE",
+        params=[agent_name],
+    ).collect()
+    if not reg:
+        return _out("ERROR", message=f"No active agent named {agent_name} in TBL_AGENT_REGISTRY.")
+    fqn = reg[0]["AGENT_FQN"]
+    if not fqn or not FQN_PATTERN.match(fqn):
+        return _out("ERROR", message=f"AGENT_FQN for {agent_name} is not a valid identifier.")
+    task_prompt = reg[0]["TASK_PROMPT"] or DEFAULT_PROMPT
+
+    proj = session.sql(
+        f"SELECT STATUS FROM {C}.TBL_PROJECT WHERE PROJECT_ID = ?", params=[project_id]
+    ).collect()
+    if not proj:
+        return _out("ERROR", message=f"Project {project_id} does not exist.")
+    if proj[0]["STATUS"] != "ACTIVE":
+        return _out("SKIPPED", message=f"Project {project_id} is {proj[0]['STATUS']}, not ACTIVE.")
+
+    runs = session.sql(
+        f"SELECT COUNT(*) AS N, COUNT_IF(STATUS = 'RUNNING') AS R FROM {C}.TBL_AGENT_RUNS "
+        "WHERE PROJECT_ID = ? AND AGENT_NAME = ?",
+        params=[project_id, agent_name],
+    ).collect()[0]
+    if runs["R"] > 0:
+        return _out("SKIPPED_BUSY", message=f"{agent_name} already has a RUNNING run for {project_id}.")
+
+    run_id = "RUN-" + uuid.uuid4().hex[:12].upper()
+    attempt_no = int(runs["N"]) + 1
+
+    lines = [
+        f"PROJECT_ID: {project_id}",
+        f"RUN_ID: {run_id}",
+        f"RUN_MODE: {run_mode}",
+        f"AGENT_NAME: {agent_name}",
+    ]
+    if reviewer_comments:
+        lines.append(f"REVIEWER_COMMENTS: {reviewer_comments}")
+    message = "\n".join(lines) + "\n\n" + task_prompt
+
+    threads = session.sql(
+        f"SELECT THREAD_ID, LAST_ASSISTANT_MESSAGE_ID FROM {C}.TBL_AGENT_THREADS "
+        "WHERE PROJECT_ID = ? AND AGENT_NAME = ?",
+        params=[project_id, agent_name],
+    ).collect()
+    thread = threads[0] if threads else None
+    body = _body(message, thread)
+
+    session.sql(
+        f"INSERT INTO {C}.TBL_AGENT_RUNS (RUN_ID, REQUEST_ID, PROJECT_ID, AGENT_NAME, RUN_MODE, ATTEMPT_NO, "
+        "STATUS, THREAD_ID, PARENT_MESSAGE_ID, REQUEST_BODY, STARTED_AT) "
+        "SELECT ?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?, PARSE_JSON(?), SYSDATE()",
+        params=[
+            run_id, request_id, project_id, agent_name, run_mode, attempt_no,
+            body.get("thread_id"), body.get("parent_message_id"), json.dumps(body),
+        ],
+    ).collect()
+    _audit(session, project_id, run_id, agent_name, "RUN_STARTED",
+           {"run_mode": run_mode, "attempt_no": attempt_no, "request_id": request_id,
+            "thread_id": body.get("thread_id")})
+
+    try:
+        try:
+            resp = _call_agent(session, fqn, body, create_thread=thread is None)
+        except Exception as exc:
+            if thread is None:
+                raise
+            _audit(session, project_id, run_id, agent_name, "THREAD_RESET",
+                   {"old_thread_id": body.get("thread_id"), "error": str(exc)[:4000]})
+            body = _body(message, None)
+            session.sql(
+                f"UPDATE {C}.TBL_AGENT_RUNS SET THREAD_ID = NULL, PARENT_MESSAGE_ID = NULL, "
+                "REQUEST_BODY = PARSE_JSON(?) WHERE RUN_ID = ?",
+                params=[json.dumps(body), run_id],
+            ).collect()
+            resp = _call_agent(session, fqn, body, create_thread=True)
+    except Exception as exc:
+        err = str(exc)[:4000]
+        session.sql(
+            f"UPDATE {C}.TBL_AGENT_RUNS SET STATUS = 'FAILED', ERROR_MESSAGE = ?, COMPLETED_AT = SYSDATE() "
+            "WHERE RUN_ID = ?",
+            params=[err, run_id],
+        ).collect()
+        _audit(session, project_id, run_id, agent_name, "RUN_FAILED", {"error": err})
+        return _out("FAILED", run_id=run_id, message=err)
+
+    resp = resp if isinstance(resp, dict) else {"raw": resp}
+    meta = resp.get("metadata") or {}
+    new_thread_id = resp.get("thread_id") or meta.get("thread_id")
+    new_message_id = meta.get("assistant_message_id")
+    if new_thread_id is not None and new_message_id is not None:
+        session.sql(
+            f"MERGE INTO {C}.TBL_AGENT_THREADS T "
+            "USING (SELECT ? AS PROJECT_ID, ? AS AGENT_NAME, ?::NUMBER AS THREAD_ID, ?::NUMBER AS MSG_ID) S "
+            "ON T.PROJECT_ID = S.PROJECT_ID AND T.AGENT_NAME = S.AGENT_NAME "
+            "WHEN MATCHED THEN UPDATE SET THREAD_ID = S.THREAD_ID, LAST_ASSISTANT_MESSAGE_ID = S.MSG_ID, "
+            "UPDATED_AT = SYSDATE() "
+            "WHEN NOT MATCHED THEN INSERT (PROJECT_ID, AGENT_NAME, THREAD_ID, LAST_ASSISTANT_MESSAGE_ID) "
+            "VALUES (S.PROJECT_ID, S.AGENT_NAME, S.THREAD_ID, S.MSG_ID)",
+            params=[project_id, agent_name, int(new_thread_id), int(new_message_id)],
+        ).collect()
+
+    has_handoff = session.sql(
+        f"SELECT COUNT(*) AS N FROM {C}.TBL_HANDOFFS WHERE RUN_ID = ?", params=[run_id]
+    ).collect()[0]["N"] > 0
+    status = "COMPLETED" if has_handoff else "NO_HANDOFF"
+    warnings = resp.get("warnings") or meta.get("warnings")
+    text = _response_text(resp)
+
+    session.sql(
+        f"UPDATE {C}.TBL_AGENT_RUNS SET STATUS = ?, THREAD_ID = ?, RESPONSE = PARSE_JSON(?), "
+        "RESPONSE_TEXT = ?, COMPLETED_AT = SYSDATE() WHERE RUN_ID = ?",
+        params=[
+            status,
+            int(new_thread_id) if new_thread_id is not None else None,
+            json.dumps(resp, default=str),
+            text,
+            run_id,
+        ],
+    ).collect()
+    _audit(session, project_id, run_id, agent_name, "RUN_FINISHED",
+           {"status": status, "thread_id": new_thread_id, "assistant_message_id": new_message_id,
+            "warnings": warnings})
+    return _out(status, run_id=run_id, thread_id=new_thread_id, attempt_no=attempt_no)
+$$;
+*
+Ü³‹Ù 606bc5d1c85e3df850867406bb67df99
+„ 
+800-platform/shared-tools/01_tool_get_project_context.sql›-- Shared tool: agent briefing for a project.
 -- Returns a VARCHAR JSON string; {"error": ...} if the project does not exist.
 USE ROLE FW_ADMIN;
 USE WAREHOUSE WH_AGENTIC_FW;
@@ -3174,21 +4165,20 @@ def _rows(session, sql, params):
 
 
 def _business_objectives(session, project_id):
-    exists = session.sql(
-        "SELECT COUNT(*) AS N FROM DB_AGENTIC_FW.INFORMATION_SCHEMA.TABLES "
-        "WHERE TABLE_SCHEMA = 'SCH_REQUIREMENTS' AND TABLE_NAME = 'TBL_BUSINESS_OBJECTIVE'"
-    ).collect()[0]["N"]
-    if not exists:
-        return []
+    """Returns (objectives, warnings); never raises."""
     try:
         rows = session.sql(
             "SELECT TO_JSON(OBJECT_CONSTRUCT(*)) AS R "
             "FROM DB_AGENTIC_FW.SCH_REQUIREMENTS.TBL_BUSINESS_OBJECTIVE WHERE PROJECT_ID = ?",
             params=[project_id],
         ).collect()
-        return [json.loads(r["R"]) for r in rows]
-    except Exception:
-        return []
+        return [json.loads(r["R"]) for r in rows], []
+    except Exception as e:
+        message = str(e)
+        missing_object = "TBL_BUSINESS_OBJECTIVE" in message.upper() or "SCH_REQUIREMENTS" in message.upper()
+        if missing_object and "does not exist or not authorized" in message:
+            return [], ["TBL_BUSINESS_OBJECTIVE not created yet"]
+        return [], [f"business_objectives lookup failed: {message}"]
 
 
 def main(session, project_id, agent_name):
@@ -3240,20 +4230,24 @@ def main(session, project_id, agent_name):
         [project_id, agent_name],
     )
 
+    objectives, warnings = _business_objectives(session, project_id)
+
     result = {
         "project": project[0],
-        "business_objectives": _business_objectives(session, project_id),
+        "business_objectives": objectives,
         "stage_status": stage_status,
         "approved_upstream_handoffs": upstream,
         "my_previous_handoffs": previous,
         "current_run": current[0] if current else None,
         "note": "A skipped upstream stage has no handoff; do not wait for or expect one.",
     }
+    if warnings:
+        result["warnings"] = warnings
     return json.dumps(result, default=str)
 $$;
-,
-ß³…Ù""212d5e11a4bc2a0b9438171666c8c369"
-Ø
+*
+«Ý…Ù 87ce4ee70ee6482b3ee2ad5200d3b1ab
+Ö
 300-platform/shared-tools/02_tool_submit_handoff.sqlò-- Shared tool: store a run's output for review. Mandatory last call of every agent.
 -- Project and agent are always taken from the run, never from the caller.
 USE ROLE FW_ADMIN;
@@ -3347,9 +4341,9 @@ def main(session, run_id, outcome, summary, payload_json=None, open_questions_js
         "message": "Handoff submitted for review. Your run is complete; stop now.",
     })
 $$;
-,
-ß³…Ù""25036761fbc54b09baf9f02933fb3582"
-£
+*
+à³…Ù 25036761fbc54b09baf9f02933fb3582
+¡
 -00-platform/shared-tools/03_tool_log_step.sqlÃ-- Shared tool: record an AGENT_STEP audit event. Project and agent come from the run.
 USE ROLE FW_ADMIN;
 USE WAREHOUSE WH_AGENTIC_FW;
@@ -3393,9 +4387,9 @@ BEGIN
     RETURN TO_JSON(OBJECT_CONSTRUCT('logged', TRUE, 'run_id', :RUN_ID, 'step_name', :STEP_NAME));
 END;
 $$;
-,
-ß³…Ù""99fd42a8a2aeffbba1e9e61cadcf15b4"
-³
+*
+à³…Ù 99fd42a8a2aeffbba1e9e61cadcf15b4
+±
 &00-platform/shared-tools/04_grants.sqlÚ-- Agents call the shared tools as FW_AGENT_SERVICE.
 USE ROLE FW_ADMIN;
 
@@ -3405,8 +4399,8 @@ GRANT USAGE ON PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.TOOL_SUBMIT_HANDOFF(VARCHAR, 
     TO ROLE FW_AGENT_SERVICE;
 GRANT USAGE ON PROCEDURE DB_AGENTIC_FW.SCH_CONTROL.TOOL_LOG_STEP(VARCHAR, VARCHAR, VARCHAR, VARCHAR)
     TO ROLE FW_AGENT_SERVICE;
-,
-ß³…Ù""28d19b1b759d0156f0c5f48e11b59ddc"
+*
+à³…Ù 28d19b1b759d0156f0c5f48e11b59ddc
 û
 100-environment/platform-setup/warehouse-setup.sql™-- Warehouse Setup
 
